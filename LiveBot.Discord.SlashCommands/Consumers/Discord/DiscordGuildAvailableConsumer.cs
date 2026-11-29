@@ -62,17 +62,7 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
             }
 
             var channelIDs = guildTextChannels.Select(i => i.Id).Distinct().ToList();
-            if (dbChannels.Any())
-            {
-                foreach (var channelId in dbChannels.Select(i => i.DiscordId).Distinct().Except(channelIDs))
-                {
-                    await _bus.Publish(new DiscordChannelDelete
-                    {
-                        GuildId = guild.Id,
-                        ChannelId = channelId,
-                    });
-                }
-            }
+            var missingChannelIds = dbChannels.Select(i => i.DiscordId).Distinct().Except(channelIDs).ToList();
 
             #endregion Handle Channels
 
@@ -86,17 +76,54 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
             if (discordGuild.Config?.MonitorRoleDiscordId != null) dbRoleIds.Add((ulong)discordGuild.Config.MonitorRoleDiscordId);
             if (discordGuild.Config?.MentionRoleDiscordId != null) dbRoleIds.Add((ulong)discordGuild.Config.MentionRoleDiscordId);
 
-            if (dbRoleIds.Any())
+            var missingRoleIds = dbRoleIds.Distinct().Except(roleIDs).ToList();
+
+            #endregion Handle Roles
+
+            if (missingChannelIds.Count == 0 && missingRoleIds.Count == 0)
+                return;
+
+            // The socket cache can be partial during a reconnect and this consumer can run late, so only Discord's REST view can justify a delete.
+            HashSet<ulong> restChannelIds;
+            HashSet<ulong> restRoleIds;
+            try
             {
-                foreach (var roleId in dbRoleIds.Distinct().Except(roleIDs))
+                var restGuild = await _client.Rest.GetGuildAsync(guild.Id);
+                if (restGuild == null)
+                    return;
+
+                restChannelIds = (await restGuild.GetChannelsAsync()).Select(i => i.Id).ToHashSet();
+                restRoleIds = restGuild.Roles.Select(i => i.Id).ToHashSet();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Skipping channel and role cleanup for {GuildId}: could not confirm against Discord REST", guild.Id);
+                return;
+            }
+
+            if (restChannelIds.Count > 0)
+            {
+                foreach (var channelId in missingChannelIds.Where(i => !restChannelIds.Contains(i)))
+                {
+                    await _bus.Publish(new DiscordChannelDelete
+                    {
+                        GuildId = guild.Id,
+                        ChannelId = channelId,
+                    });
+                }
+            }
+
+            if (restRoleIds.Count > 0)
+            {
+                foreach (var roleId in missingRoleIds.Where(i => !restRoleIds.Contains(i)))
+                {
                     await _bus.Publish(new DiscordRoleDelete
                     {
                         GuildId = guild.Id,
                         RoleId = roleId,
                     });
+                }
             }
-
-            #endregion Handle Roles
         }
     }
 }
