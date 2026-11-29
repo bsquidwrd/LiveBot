@@ -1,8 +1,8 @@
-﻿using LiveBot.Core.Repository.Models;
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Threading.Tasks;
+using LiveBot.Core.Repository.Models;
 
 namespace LiveBot.Core.Repository.Interfaces
 {
@@ -24,6 +24,23 @@ namespace LiveBot.Core.Repository.Interfaces
         /// <param name="predicate"></param>
         /// <returns></returns>
         Task<long> LongCountAsync(Expression<Func<TModel, bool>> predicate);
+
+        /// <summary>
+        /// Counts the non-deleted entities for each distinct value of the given key. Keys with no
+        /// entities are absent from the result.
+        /// </summary>
+        /// <typeparam name="TKey">The type of the key to group by.</typeparam>
+        /// <param name="keySelector">Selects the key to group by. Must be translatable to SQL.</param>
+        /// <returns>The number of entities per key.</returns>
+        Task<Dictionary<TKey, long>> LongCountByAsync<TKey>(Expression<Func<TModel, TKey>> keySelector);
+
+        /// <summary>
+        /// Counts the distinct values of the given selector across non-deleted entities; a null counts as one value.
+        /// </summary>
+        /// <typeparam name="TValue">The type of the selected value.</typeparam>
+        /// <param name="selector">Selects the value to count. Must be translatable to SQL.</param>
+        /// <returns>The number of distinct values.</returns>
+        Task<long> LongDistinctCountAsync<TValue>(Expression<Func<TModel, TValue>> selector);
 
         /// <summary>
         /// Gets an entity based on it's Id.
@@ -73,6 +90,32 @@ namespace LiveBot.Core.Repository.Interfaces
         /// <param name="pageSize">The size of each page. <seealso cref="GetPageCountAsync"/></param>
         /// <returns>The <see cref="Task"/>.</returns>
         Task<IEnumerable<TModel>> FindInOrderAsync(Expression<Func<TModel, bool>> predicate, Expression<Func<TModel, long>> order, int page, int pageSize);
+
+        /// <summary>
+        /// Finds up to <paramref name="take"/> entities matching the predicate, ordered descending by the given key.
+        /// </summary>
+        /// <typeparam name="TKey">The type of the ordering key.</typeparam>
+        /// <param name="predicate">The filter used to find the entities. Must be translatable to SQL.</param>
+        /// <param name="orderByDescending">The key to order by, newest/largest first.</param>
+        /// <param name="take">The maximum number of entities to return.</param>
+        /// <returns>The <see cref="Task"/>.</returns>
+        Task<List<TModel>> FindOrderedAsync<TKey>(Expression<Func<TModel, bool>> predicate, Expression<Func<TModel, TKey>> orderByDescending, int take);
+
+        /// <summary>
+        /// Finds the first entity matching the predicate when ordered descending by the given key, or default if none match.
+        /// </summary>
+        /// <typeparam name="TKey">The type of the ordering key.</typeparam>
+        /// <param name="predicate">The filter used to find the entity. Must be translatable to SQL.</param>
+        /// <param name="orderByDescending">The key to order by, newest/largest first.</param>
+        /// <returns>The <see cref="Task"/>.</returns>
+        Task<TModel> FirstOrderedAsync<TKey>(Expression<Func<TModel, bool>> predicate, Expression<Func<TModel, TKey>> orderByDescending);
+
+        /// <summary>
+        /// Determines whether any non-deleted entity matches the predicate.
+        /// </summary>
+        /// <param name="predicate">The filter to check. Must be translatable to SQL.</param>
+        /// <returns>The <see cref="Task"/>.</returns>
+        Task<bool> AnyAsync(Expression<Func<TModel, bool>> predicate);
 
         /// <summary>
         /// Given a number of entities per page returns how many pages of entities are in the database.

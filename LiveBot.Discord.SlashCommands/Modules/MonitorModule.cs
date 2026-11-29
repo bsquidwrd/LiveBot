@@ -1,4 +1,6 @@
-﻿using CsvHelper;
+﻿using System.Globalization;
+using System.Linq.Expressions;
+using CsvHelper;
 using CsvHelper.Configuration;
 using Discord;
 using Discord.Interactions;
@@ -8,8 +10,6 @@ using LiveBot.Core.Repository.Models.Discord;
 using LiveBot.Core.Repository.Models.Streams;
 using LiveBot.Core.Repository.Static;
 using LiveBot.Discord.SlashCommands.Helpers;
-using System.Globalization;
-using System.Linq.Expressions;
 
 namespace LiveBot.Discord.SlashCommands.Modules
 {
@@ -21,10 +21,10 @@ namespace LiveBot.Discord.SlashCommands.Modules
         private readonly IUnitOfWork _work;
         private readonly IEnumerable<ILiveBotMonitor> _monitors;
 
-        public MonitorModule(ILogger<MonitorModule> logger, IUnitOfWorkFactory factory, IEnumerable<ILiveBotMonitor> monitors)
+        public MonitorModule(ILogger<MonitorModule> logger, IUnitOfWork work, IEnumerable<ILiveBotMonitor> monitors)
         {
             _logger = logger;
-            _work = factory.Create();
+            _work = work;
             _monitors = monitors;
         }
 
@@ -91,7 +91,7 @@ namespace LiveBot.Discord.SlashCommands.Modules
                 LiveMessage = LiveMessage.Trim();
                 if (String.IsNullOrWhiteSpace(LiveMessage)) LiveMessage = "default";
                 if (String.Equals(LiveMessage, "default", StringComparison.InvariantCultureIgnoreCase))
-                    LiveMessage = (guild?.Config?.Message ?? Defaults.NotificationMessage);
+                    LiveMessage = NotificationHelpers.GetGuildDefaultMessage(guild);
 
                 var subscription = await EditStreamSubscriptionAsync(monitor: monitor, uri: ProfileURL, message: LiveMessage, guild: Context.Guild, channel: WhereToPost);
                 await MonitorUtils.ConsolidateRoleMentions(work: _work, subscription: subscription, role1, role2, role3, role4, role5);
@@ -184,7 +184,7 @@ namespace LiveBot.Discord.SlashCommands.Modules
             if (!String.IsNullOrWhiteSpace(LiveMessage))
             {
                 if (LiveMessage.Equals("default", StringComparison.InvariantCultureIgnoreCase))
-                    LiveMessage = (guild?.Config?.Message ?? Defaults.NotificationMessage);
+                    LiveMessage = NotificationHelpers.GetGuildDefaultMessage(guild);
                 ResponseMessage += $"Updated message to {Format.Code(LiveMessage)}. ";
             }
 
@@ -227,10 +227,7 @@ namespace LiveBot.Discord.SlashCommands.Modules
                 var resultMessage = "Unkown error occurred";
                 try
                 {
-                    var rolesToMention = await _work.RoleToMentionRepository.FindAsync(i => i.StreamSubscription == subscription);
-                    foreach (var roleToMention in rolesToMention)
-                        await _work.RoleToMentionRepository.RemoveAsync(roleToMention.Id);
-                    await _work.SubscriptionRepository.RemoveAsync(subscription.Id);
+                    await _work.SubscriptionRepository.RemoveWithRolesAsync(subscription.Id);
 
                     _logger.LogInformation(
                         message: "Stream Subscription deleted for {ServiceType} {Username} ({UserId}) by {DiscordUsername} ({DiscordUserId}) in {GuildName} ({GuildId}))",
@@ -318,19 +315,38 @@ You can find a full guide here: {Format.EscapeUrl("https://bsquidwrd.gitbook.io/
             [Summary(name: "profile-url", description: "The profile page of the streamer")] Uri ProfileURL
         )
         {
-            var monitor = GetMonitor(uri: ProfileURL);
-            var user = await monitor.GetUser(profileURL: ProfileURL.AbsoluteUri);
-            var stream = await monitor.GetStream_Force(user: user);
-            if (stream == null)
+            var monitor = _monitors.FirstOrDefault(x => x.IsValid(ProfileURL.AbsoluteUri) && x.IsEnabled);
+            if (monitor == null)
             {
-                await FollowupAsync(text: $"Looks like {user.DisplayName} is not live right now", ephemeral: true);
+                await FollowupAsync(text: "Unsupported or invalid profile URL", ephemeral: true);
+                return;
             }
-            else
+
+            try
             {
+                var user = await monitor.GetUser(profileURL: ProfileURL.AbsoluteUri);
+                if (user == null)
+                {
+                    await FollowupAsync(text: "Could not find that channel", ephemeral: true);
+                    return;
+                }
+
+                var stream = await monitor.GetStream_Force(user: user);
+                if (stream == null)
+                {
+                    await FollowupAsync(text: $"Looks like {user.DisplayName} is not live right now", ephemeral: true);
+                    return;
+                }
+
                 var streamEmbed = NotificationHelpers.GetStreamEmbed(stream: stream, user: stream.User, game: stream.Game);
                 var bogusSubscription = new StreamSubscription() { Message = Defaults.NotificationMessage };
                 var notificationMessage = NotificationHelpers.GetNotificationMessage(guild: Context.Guild, stream: stream, subscription: bogusSubscription);
                 await FollowupAsync(text: notificationMessage, embed: streamEmbed, ephemeral: true);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error checking stream status for {Url}", ProfileURL.AbsoluteUri);
+                await FollowupAsync(text: "Error checking stream status; please try again later", ephemeral: true);
             }
         }
 
@@ -572,7 +588,8 @@ You can find a full guide here: {Format.EscapeUrl("https://bsquidwrd.gitbook.io/
                 var newSubscription = new StreamSubscription()
                 {
                     User = streamUser,
-                    DiscordGuild = discordGuild
+                    DiscordGuild = discordGuild,
+                    Message = NotificationHelpers.GetGuildDefaultMessage(discordGuild)
                 };
                 await _work.SubscriptionRepository.AddAsync(newSubscription);
                 subscription = await _work.SubscriptionRepository.SingleOrDefaultAsync(streamSubscriptionPredicate);
@@ -580,8 +597,11 @@ You can find a full guide here: {Format.EscapeUrl("https://bsquidwrd.gitbook.io/
 
             if (discordChannel != null)
                 subscription.DiscordChannel = discordChannel;
-            if (message != null)
+            if (!String.IsNullOrWhiteSpace(message))
                 subscription.Message = message;
+            // Rows saved before #108 can still have no message.
+            if (String.IsNullOrWhiteSpace(subscription.Message))
+                subscription.Message = NotificationHelpers.GetGuildDefaultMessage(discordGuild);
 
             if (subscription.RolesToMention != null)
                 if (subscription.RolesToMention.Any() && !subscription.Message.Contains("{role}", StringComparison.InvariantCultureIgnoreCase))

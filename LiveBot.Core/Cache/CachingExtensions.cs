@@ -1,10 +1,14 @@
-﻿using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using StackExchange.Redis;
-using System;
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using StackExchange.Redis;
 
 namespace LiveBot.Core.Cache
 {
@@ -101,6 +105,28 @@ namespace LiveBot.Core.Cache
         }
 
         /// <summary>
+        /// Set several items in a list in Redis with a single round trip
+        /// </summary>
+        /// <typeparam name="T"></typeparam>
+        /// <param name="redis"></param>
+        /// <param name="recordId"></param>
+        /// <param name="items">Items to store, keyed by field name</param>
+        /// <returns></returns>
+        public static async Task SetListItemsAsync<T>(this ConnectionMultiplexer redis, string recordId, IEnumerable<KeyValuePair<string, T>> items)
+        {
+            HashEntry[] entries = items
+                .Select(i => new HashEntry(i.Key, JsonSerializer.Serialize(value: i.Value, options: jsonSerializerOptions)))
+                .ToArray();
+            if (entries.Length == 0)
+                return;
+
+            StackExchange.Redis.IDatabase cache = redis.GetDatabase();
+            recordId = $"{redis.ClientName}:{recordId}".ToLower();
+
+            await cache.HashSetAsync(key: recordId, hashFields: entries);
+        }
+
+        /// <summary>
         /// Get an item from a list in Redis
         /// </summary>
         /// <typeparam name="T"></typeparam>
@@ -113,10 +139,6 @@ namespace LiveBot.Core.Cache
             StackExchange.Redis.IDatabase cache = redis.GetDatabase();
             recordId = $"{redis.ClientName}:{recordId}".ToLower();
 
-            var recordExists = await cache.HashExistsAsync(key: recordId, hashField: fieldName);
-            if (!recordExists)
-                return default;
-
             var jsonData = await cache.HashGetAsync(key: recordId, hashField: fieldName);
 
             if (jsonData.IsNullOrEmpty || !jsonData.HasValue)
@@ -127,6 +149,48 @@ namespace LiveBot.Core.Cache
             {
                 return JsonSerializer.Deserialize<T>(json: jsonData.ToString(), options: jsonSerializerOptions);
             }
+        }
+
+        /// <summary>
+        /// Get several items from a list in Redis with a single round trip
+        /// </summary>
+        /// <typeparam name="T"></typeparam>
+        /// <param name="redis"></param>
+        /// <param name="recordId"></param>
+        /// <param name="fieldNames"></param>
+        /// <returns>The items that were found, keyed by field name; missing fields are omitted</returns>
+        public static async Task<Dictionary<string, T>> GetListItemsAsync<T>(this ConnectionMultiplexer redis, string recordId, IReadOnlyCollection<string> fieldNames)
+        {
+            var items = new Dictionary<string, T>();
+            if (fieldNames.Count == 0)
+                return items;
+
+            StackExchange.Redis.IDatabase cache = redis.GetDatabase();
+            recordId = $"{redis.ClientName}:{recordId}".ToLower();
+
+            RedisValue[] fields = fieldNames.Select(f => (RedisValue)f).ToArray();
+            RedisValue[] values = await cache.HashGetAsync(key: recordId, hashFields: fields);
+
+            for (int i = 0; i < fields.Length; i++)
+            {
+                if (values[i].IsNullOrEmpty)
+                    continue;
+
+                // One unreadable entry is a cache miss, not a reason to fail the whole batch.
+                T item;
+                try
+                {
+                    item = JsonSerializer.Deserialize<T>(json: values[i].ToString(), options: jsonSerializerOptions);
+                }
+                catch (JsonException)
+                {
+                    continue;
+                }
+
+                if (item != null)
+                    items[fields[i].ToString()] = item;
+            }
+            return items;
         }
 
         public static async Task<bool> DeleteListItemAsync(this ConnectionMultiplexer redis, string recordId, string fieldName)
@@ -142,8 +206,7 @@ namespace LiveBot.Core.Cache
             StackExchange.Redis.IDatabase cache = redis.GetDatabase();
             recordId = $"{redis.ClientName}:{recordId}".ToLower();
 
-            var hashFields = await cache.HashKeysAsync(key: recordId);
-            return await cache.HashDeleteAsync(key: recordId, hashFields: hashFields);
+            return await cache.KeyDeleteAsync(key: recordId) ? 1 : 0;
         }
 
         /// <summary>
@@ -176,6 +239,60 @@ namespace LiveBot.Core.Cache
             string lockRecordId = $"lock:{redis.ClientName}:{recordId}".ToLower();
 
             return await cache.LockTakeAsync(key: lockRecordId, value: identifier.ToString(), expiry: expiryTime);
+        }
+
+        /// <summary>
+        /// Try to obtain a lock for a record, retrying with a jittered backoff until <paramref name="waitTimeout"/> elapses
+        /// </summary>
+        /// <returns>true if the lock was obtained, false if the wait timed out</returns>
+        public static async Task<bool> AcquireLockAsync(this ConnectionMultiplexer redis, string recordId, Guid identifier, TimeSpan lockExpiry, TimeSpan waitTimeout, CancellationToken cancellationToken = default)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            for (int attempt = 0; ; attempt++)
+            {
+                if (await redis.ObtainLockAsync(recordId: recordId, identifier: identifier, expiryTime: lockExpiry))
+                    return true;
+
+                if (!await BackoffAsync(attempt, stopwatch, waitTimeout, cancellationToken))
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// Wait for the lock on a record to be released, polling with a jittered backoff until <paramref name="waitTimeout"/> elapses
+        /// </summary>
+        /// <returns>true if no lock is in place, false if the wait timed out</returns>
+        public static async Task<bool> WaitForUnlockAsync(this ConnectionMultiplexer redis, string recordId, TimeSpan waitTimeout, CancellationToken cancellationToken = default)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            for (int attempt = 0; ; attempt++)
+            {
+                if (!await redis.CheckForLockAsync(recordId: recordId))
+                    return true;
+
+                if (!await BackoffAsync(attempt, stopwatch, waitTimeout, cancellationToken))
+                    return false;
+            }
+        }
+
+        private static readonly TimeSpan LockRetryInitialDelay = TimeSpan.FromMilliseconds(50);
+        private static readonly TimeSpan LockRetryMaxDelay = TimeSpan.FromMilliseconds(500);
+
+        /// <summary>
+        /// Delays before the next lock attempt, never sleeping past the deadline. Returns false when no time is left to wait.
+        /// </summary>
+        private static async Task<bool> BackoffAsync(int attempt, Stopwatch stopwatch, TimeSpan waitTimeout, CancellationToken cancellationToken)
+        {
+            TimeSpan remaining = waitTimeout - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+                return false;
+
+            // The shift is capped so a long wait cannot overflow before Math.Min clamps to the max delay.
+            TimeSpan backoff = TimeSpan.FromTicks(Math.Min(LockRetryMaxDelay.Ticks, LockRetryInitialDelay.Ticks << Math.Min(attempt, 10)));
+            TimeSpan jittered = backoff * (0.5 + (Random.Shared.NextDouble() * 0.5));
+
+            await Task.Delay(jittered < remaining ? jittered : remaining, cancellationToken);
+            return true;
         }
 
         /// <summary>

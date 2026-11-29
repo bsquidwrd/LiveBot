@@ -65,7 +65,7 @@ namespace LiveBot.Discord.SlashCommands.Helpers
 
                 .AddField(name: "Profile", value: subscription.User.ProfileURL, inline: true)
                 .AddField(name: "Channel", value: MentionUtils.MentionChannel(subscription.DiscordChannel.DiscordId), inline: true)
-                .AddField(name: "Message", value: subscription.Message, inline: false)
+                .AddField(name: "Message", value: String.IsNullOrWhiteSpace(subscription.Message) ? NotificationHelpers.GetGuildDefaultMessage(subscription.DiscordGuild) : subscription.Message, inline: false)
                 .AddField(name: "Roles", value: !subscription.RolesToMention.Any() ? "none" : String.Join(", ", roleStrings), inline: false)
 
                 .WithFooter(text: $"Page {currentSpot + 1}/{subscriptionCount}")
@@ -86,7 +86,7 @@ namespace LiveBot.Discord.SlashCommands.Helpers
                 if (currentRolesToMention.Any())
                 {
                     var rolesToDelete = currentRolesToMention.Where(i => !roleIds.Contains(i.DiscordRoleId)).ToList();
-                    rolesToDelete.ForEach(async i => await work.RoleToMentionRepository.RemoveAsync(i.Id));
+                    await work.RoleToMentionRepository.RemoveRangeAsync(rolesToDelete.Select(i => i.Id).ToList());
                     RolesUpdated = true;
                 }
                 foreach (var roleId in roleIds)

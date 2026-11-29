@@ -1,9 +1,9 @@
-﻿using Discord;
+﻿using System.Reflection;
+using Discord;
 using Discord.Interactions;
 using Discord.WebSocket;
-using LiveBot.Core.Repository.Interfaces;
+using LiveBot.Discord.SlashCommands.HealthChecks;
 using LiveBot.Discord.SlashCommands.Helpers;
-using System.Reflection;
 
 namespace LiveBot.Discord.SlashCommands
 {
@@ -13,10 +13,10 @@ namespace LiveBot.Discord.SlashCommands
         private readonly DiscordShardedClient _client;
         private readonly InteractionService _interactionService;
         private readonly InteractionHandler _interactionHandler;
-        private readonly IUnitOfWorkFactory _factory;
         private readonly IConfiguration _configuration;
         private readonly LiveBotDiscordEventHandlers _eventHandlers;
         private readonly IServiceProvider _services;
+        private readonly DiscordGatewayState _gatewayState;
         private readonly bool IsDebug;
 
         public LiveBot(
@@ -24,28 +24,26 @@ namespace LiveBot.Discord.SlashCommands
             DiscordShardedClient discordClient,
             InteractionService interactionService,
             InteractionHandler interactionHandler,
-            IUnitOfWorkFactory factory,
             IConfiguration configuration,
             LiveBotDiscordEventHandlers eventHandlers,
-            IServiceProvider services
+            IServiceProvider services,
+            DiscordGatewayState gatewayState
         )
         {
             _logger = logger;
             _client = discordClient;
             _interactionService = interactionService;
             _interactionHandler = interactionHandler;
-            _factory = factory;
             _configuration = configuration;
             _eventHandlers = eventHandlers;
             _services = services;
+            _gatewayState = gatewayState;
 
             IsDebug = Convert.ToBoolean(_configuration.GetValue<string>("IsDebug") ?? "false");
         }
 
         public async Task StartAsync(CancellationToken cancellationToken)
         {
-            _factory.Migrate();
-
             // Register custome TYpe Converters
             _interactionService.AddTypeConverter<Uri>(new UriConverter());
 
@@ -63,6 +61,8 @@ namespace LiveBot.Discord.SlashCommands
             _client.Log += _interactionHandler.LogAsync;
             _client.ShardReady += _eventHandlers.OnReady; // This is everything else
             _client.ShardReady += _interactionHandler.ReadyAsync; // This handles admin command loading
+            _client.ShardConnected += _gatewayState.ShardConnected;
+            _client.ShardDisconnected += _gatewayState.ShardDisconnected;
             _interactionService.Log += _interactionHandler.LogAsync;
 
             // Guild Events

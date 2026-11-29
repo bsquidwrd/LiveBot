@@ -1,4 +1,5 @@
 using LiveBot.Discord.SlashCommands;
+using LiveBot.Discord.SlashCommands.HealthChecks;
 using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -9,12 +10,9 @@ var app = builder.Build();
 
 app.UseSerilogRequestLogging();
 
-await app.RegisterLiveBot();
+app.RegisterLiveBot();
 
 app.MapGet("/", () => "Up");
-app.MapGet("/healthcheck", () => {
-  app.Logger.LogInformation("Healthcheck Success");
-  return "OK";
-});
+app.MapLiveBotHealthChecks();
 
 app.Run();

@@ -1,4 +1,5 @@
-﻿using Discord;
+﻿using System.Linq.Expressions;
+using Discord;
 using Discord.Net;
 using Discord.WebSocket;
 using LiveBot.Core.Contracts.Discord;
@@ -9,7 +10,6 @@ using LiveBot.Core.Repository.Static;
 using LiveBot.Discord.SlashCommands.Helpers;
 using LiveBot.Discord.SlashCommands.Models;
 using MassTransit;
-using System.Linq.Expressions;
 
 namespace LiveBot.Discord.SlashCommands.Consumers.Discord
 {
@@ -20,10 +20,10 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
         private readonly IEnumerable<ILiveBotMonitor> _monitors;
         private readonly ILogger<DiscordMemberLiveConsumer> _logger;
 
-        public DiscordMemberLiveConsumer(DiscordShardedClient client, IUnitOfWorkFactory factory, IEnumerable<ILiveBotMonitor> monitors, ILogger<DiscordMemberLiveConsumer> logger)
+        public DiscordMemberLiveConsumer(DiscordShardedClient client, IUnitOfWork work, IEnumerable<ILiveBotMonitor> monitors, ILogger<DiscordMemberLiveConsumer> logger)
         {
             _client = client;
-            _work = factory.Create();
+            _work = work;
             _monitors = monitors;
             _logger = logger;
         }
@@ -57,14 +57,15 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
             if (userGame == null)
                 return;
 
+            // SocketUser.MutualGuilds only covers the shard that owns the user, so walk every shard.
             var mutualGuilds = new List<SocketGuild>();
+            var seenGuildIds = new HashSet<ulong>();
             foreach (DiscordSocketClient shard in _client.Shards)
             {
                 foreach (SocketGuild guild in shard.Guilds)
                 {
-                    if (guild.GetUser(user.Id) != null)
-                        if (!mutualGuilds.Any(i => i.Id == guild.Id))
-                            mutualGuilds.Add(guild);
+                    if (guild.GetUser(user.Id) != null && seenGuildIds.Add(guild.Id))
+                        mutualGuilds.Add(guild);
                 }
             }
 
@@ -129,16 +130,16 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
                 var embed = NotificationHelpers.GetStreamEmbed(discordStream, discordUser, discordGame);
                 var liveMessage = NotificationHelpers.GetNotificationMessage(guild: guild, stream: discordStream, config: guildConfig, user: discordUser, game: discordGame);
 
+                // Rows starting after LiveTime also match, same as the original in-memory check.
+                var previousCutoff = message.LiveTime.AddMinutes(-60);
                 Expression<Func<StreamNotification, bool>> previousNotificationPredicate = (i =>
                         i.User_SourceID == guildUser.Id.ToString()
                         && i.DiscordGuild_DiscordId == guild.Id
                         && i.DiscordChannel_DiscordId == channel.Id
+                        && i.Success == true
+                        && i.Stream_StartTime >= previousCutoff
                     );
-                var previousNotifications = await _work.NotificationRepository.FindAsync(previousNotificationPredicate);
-                previousNotifications = previousNotifications.Where(i =>
-                        message.LiveTime.Subtract(i.Stream_StartTime).TotalMinutes <= 60 // If within an hour of their last start time
-                        && i.Success == true // Only pull Successful notifications
-                    );
+                var hasPreviousNotification = await _work.NotificationRepository.AnyAsync(previousNotificationPredicate);
 
                 var guildRole = guildConfig.MentionRoleDiscordId != null ? guild.GetRole((ulong)guildConfig.MentionRoleDiscordId) : null;
                 var newStreamNotification = new StreamNotification
@@ -179,7 +180,7 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
 
                 // If there is already 1 or more notifications that were successful in the past hour
                 // mark this current one as a success
-                if (previousNotifications.Any())
+                if (hasPreviousNotification)
                     newStreamNotification.Success = true;
 
                 await _work.NotificationRepository.AddOrUpdateAsync(newStreamNotification, notificationPredicate);
@@ -189,29 +190,23 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
                 if (newStreamNotification.Success == true)
                     continue;
 
+                // Claimed before posting so a message retry after a successful post finds this row
+                // through the previous-notification check and skips it instead of posting again.
+                streamNotification.Success = true;
+                streamNotification.LogMessage = $"Sending at {DateTime.UtcNow:o}";
+                await _work.NotificationRepository.UpdateAsync(streamNotification);
+
+                IUserMessage discordMessage;
                 try
                 {
-                    var discordMessage = await channel.SendMessageAsync(text: liveMessage, embed: embed);
-                    streamNotification.DiscordMessage_DiscordId = discordMessage.Id;
-                    streamNotification.Success = true;
-                    streamNotification.LogMessage = "From Discord Role Monitor";
-                    await _work.NotificationRepository.UpdateAsync(streamNotification);
-
-                    _logger.LogInformation(
-                        message: "Sent notification for {NotificationId} {ServiceType} {Username} {GuildId} {ChannelId} {@RoleIds}, {Message} {IsFromRole}, {MillisecondsToPost}",
-                        streamNotification.Id,
-                        streamNotification.ServiceType,
-                        streamNotification.User_Username,
-                        streamNotification.DiscordGuild_DiscordId.ToString(),
-                        streamNotification.DiscordChannel_DiscordId.ToString(),
-                        streamNotification.DiscordRole_DiscordId?.ToString().Split(","),
-                        streamNotification.Message,
-                        true,
-                        (DateTime.UtcNow - streamNotification.Stream_StartTime).TotalMilliseconds
-                    );
+                    discordMessage = await channel.SendMessageAsync(text: liveMessage, embed: embed);
                 }
                 catch (Exception ex)
                 {
+                    streamNotification.Success = false;
+                    streamNotification.LogMessage = $"Error sending notification at {DateTime.UtcNow:o}: {ex.Message}";
+                    await _work.NotificationRepository.UpdateAsync(streamNotification);
+
                     if (ex is HttpException discordError)
                     {
                         // You lack permissions to perform that action
@@ -240,7 +235,26 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
                             (DateTime.UtcNow - streamNotification.Stream_StartTime).TotalMilliseconds
                         );
                     }
+
+                    continue;
                 }
+
+                streamNotification.DiscordMessage_DiscordId = discordMessage.Id;
+                streamNotification.LogMessage = "From Discord Role Monitor";
+                await _work.NotificationRepository.UpdateAsync(streamNotification);
+
+                _logger.LogInformation(
+                    message: "Sent notification for {NotificationId} {ServiceType} {Username} {GuildId} {ChannelId} {@RoleIds}, {Message} {IsFromRole}, {MillisecondsToPost}",
+                    streamNotification.Id,
+                    streamNotification.ServiceType,
+                    streamNotification.User_Username,
+                    streamNotification.DiscordGuild_DiscordId.ToString(),
+                    streamNotification.DiscordChannel_DiscordId.ToString(),
+                    streamNotification.DiscordRole_DiscordId?.ToString().Split(","),
+                    streamNotification.Message,
+                    true,
+                    (DateTime.UtcNow - streamNotification.Stream_StartTime).TotalMilliseconds
+                );
             }
         }
     }

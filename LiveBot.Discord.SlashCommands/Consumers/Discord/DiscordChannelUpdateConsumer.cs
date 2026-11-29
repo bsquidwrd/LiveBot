@@ -1,8 +1,8 @@
-﻿using LiveBot.Core.Contracts.Discord;
+﻿using System.Linq.Expressions;
+using LiveBot.Core.Contracts.Discord;
 using LiveBot.Core.Repository.Interfaces;
 using LiveBot.Core.Repository.Models.Discord;
 using MassTransit;
-using System.Linq.Expressions;
 
 namespace LiveBot.Discord.SlashCommands.Consumers.Discord
 {
@@ -11,9 +11,9 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Discord
         private readonly IUnitOfWork _work;
         private readonly ILogger<DiscordChannelUpdateConsumer> _logger;
 
-        public DiscordChannelUpdateConsumer(IUnitOfWorkFactory factory, ILogger<DiscordChannelUpdateConsumer> logger)
+        public DiscordChannelUpdateConsumer(IUnitOfWork work, ILogger<DiscordChannelUpdateConsumer> logger)
         {
-            _work = factory.Create();
+            _work = work;
             _logger = logger;
         }
 

@@ -1,4 +1,6 @@
-﻿using LiveBot.Core.Cache;
+﻿using System.Collections.Concurrent;
+using System.Timers;
+using LiveBot.Core.Cache;
 using LiveBot.Core.Repository.Base.Monitor;
 using LiveBot.Core.Repository.Interfaces;
 using LiveBot.Core.Repository.Interfaces.Monitor;
@@ -8,8 +10,6 @@ using LiveBot.Watcher.Twitch.Contracts;
 using LiveBot.Watcher.Twitch.Models;
 using MassTransit;
 using StackExchange.Redis;
-using System.Collections.Concurrent;
-using System.Timers;
 using TwitchLib.Api;
 using TwitchLib.Api.Auth;
 using TwitchLib.Api.Core.Exceptions;
@@ -26,7 +26,7 @@ namespace LiveBot.Watcher.Twitch
     public class TwitchMonitor : BaseLiveBotMonitor
     {
         private readonly ILogger<TwitchMonitor> _logger;
-        public LiveStreamMonitorService Monitor;
+        public TrackedLiveStreamMonitorService Monitor;
         public TwitchAPI API;
         public IBus _bus;
         public bool IsWatcher = false;
@@ -34,6 +34,7 @@ namespace LiveBot.Watcher.Twitch
         private readonly ConnectionMultiplexer _cache;
         private readonly int RetryDelay = 1000 * 5; // 5 seconds
         private readonly int ApiRetryCount = 5; // How many times to retry API requests
+        private readonly TimeSpan AuthRetryDelay = TimeSpan.FromMinutes(1);
         private readonly string _authCacheName = "twitch:auth";
         private readonly string _gameCacheName = "twitch:games";
         private readonly string _userCacheName = "twitch:users";
@@ -69,11 +70,38 @@ namespace LiveBot.Watcher.Twitch
         public System.Timers.Timer RefreshUsersTimer;
         public System.Timers.Timer ClearCacheTimer;
         public System.Timers.Timer RefreshMonitoredUsersTimer;
+        private System.Timers.Timer? _userRetryTimer;
+        private int _userRetryAttempts;
+        private readonly SemaphoreSlim _userUpdateLock = new SemaphoreSlim(1, 1);
+
+        private long _authExpiresAtTicks;
+        private int _consecutiveAuthFailures;
+        private long _monitorStartedAtTicks;
+
+        /// <summary>Expiry of the access token currently in use, or null before the first successful auth update</summary>
+        public DateTime? AuthExpiresAt => FromTicks(Interlocked.Read(ref _authExpiresAtTicks));
+
+        /// <summary>Auth updates that have failed since the last successful one</summary>
+        public int ConsecutiveAuthFailures => Volatile.Read(ref _consecutiveAuthFailures);
+
+        /// <summary>When the live stream monitor was started, or null if it has not been</summary>
+        public DateTime? MonitorStartedAt => FromTicks(Interlocked.Read(ref _monitorStartedAtTicks));
+
+        private static DateTime? FromTicks(long ticks) => ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
 
         // My caches
         private ConcurrentDictionary<string, ILiveBotGame> _gameCache = new ConcurrentDictionary<string, ILiveBotGame>();
 
         private ConcurrentDictionary<string, ILiveBotUser> _userCache = new ConcurrentDictionary<string, ILiveBotUser>();
+
+        // TwitchLib raises OnStreamUpdate on every poll for every live stream, changed or not.
+        private readonly ConcurrentDictionary<string, (PublishedStreamState State, DateTime PublishedAt)> _publishedStreamState = new();
+
+        // Subscription changes are not visible to the watcher, so unchanged live streams still republish this often.
+        private static readonly TimeSpan StreamRepublishInterval = TimeSpan.FromMinutes(10);
+
+        // The stream id changes when a channel restarts between polls without TwitchLib seeing it go offline.
+        private readonly record struct PublishedStreamState(string StreamId, string Title, string GameId);
 
         /// <summary>
         /// Represents the whole Service for Twitch Monitoring
@@ -97,7 +125,7 @@ namespace LiveBot.Watcher.Twitch
 
             var rateLimiter = TimeLimiter.GetFromMaxCountByInterval(800, TimeSpan.FromMinutes(1));
             API = new TwitchAPI(rateLimiter: rateLimiter);
-            Monitor = new LiveStreamMonitorService(api: API, checkIntervalInSeconds: 60, maxStreamRequestCountPerRequest: 100);
+            Monitor = new TrackedLiveStreamMonitorService(api: API, logger: logger, checkIntervalInSeconds: 60, maxStreamRequestCountPerRequest: 100);
 
             ClientId = _configuration.GetValue<string>("TwitchClientId") ?? "";
             ClientSecret = _configuration.GetValue<string>("TwitchClientSecret") ?? "";
@@ -121,207 +149,217 @@ namespace LiveBot.Watcher.Twitch
             _logger.LogDebug("Monitor service successfully connected to Twitch! {ServiceType}", ServiceType);
         }
 
+        // Handler signatures are fixed as void by TwitchLib and System.Timers, and an exception escaping an async void
+        // method is rethrown on the thread pool where it terminates the process.
+        private async void FireAndLog(Func<Task> work, string operation)
+        {
+            try
+            {
+                await work();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(exception: ex, message: "Error running {Operation} for {ServiceType}", operation, ServiceType);
+            }
+        }
+
         public async void Monitor_OnStreamOnline(object? sender, OnStreamOnlineArgs e)
         {
-            if (!IsWatcher) return;
-            ILiveBotUser? user = await GetUserById(e.Stream.UserId);
-            if (user == null) return;
-            ILiveBotGame game = await GetGame(e.Stream.GameId);
-            ILiveBotStream stream = new TwitchStream(BaseURL, ServiceType, e.Stream, user, game);
-            await PublishStreamOnline(stream);
+            try
+            {
+                if (!IsWatcher) return;
+
+                ILiveBotUser? user = await GetUserById(e.Stream.UserId);
+                if (user == null)
+                {
+                    _logger.LogWarning("Could not find user {UserId} for online event", e.Stream.UserId);
+                    return;
+                }
+
+                ILiveBotGame game = await GetGame(e.Stream.GameId);
+                ILiveBotStream stream = new TwitchStream(BaseURL, ServiceType, e.Stream, user, game);
+
+                if (await PublishStreamOnline(stream))
+                    _publishedStreamState[e.Stream.UserId] = (ToPublishedState(e.Stream), DateTime.UtcNow);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(exception: ex, message: "Error handling {ServiceType} stream online for {UserId}", ServiceType, e.Stream?.UserId);
+            }
         }
 
         public async void Monitor_OnStreamUpdate(object? sender, OnStreamUpdateArgs e)
         {
-            if (!IsWatcher) return;
-            ILiveBotUser? user = await GetUserById(e.Stream.UserId);
-            if (user == null) return;
-            ILiveBotGame game = await GetGame(e.Stream.GameId);
-            ILiveBotStream stream = new TwitchStream(BaseURL, ServiceType, e.Stream, user, game);
-            await PublishStreamUpdate(stream);
+            try
+            {
+                if (!IsWatcher) return;
+
+                PublishedStreamState current = ToPublishedState(e.Stream);
+                if (_publishedStreamState.TryGetValue(e.Stream.UserId, out var published)
+                    && published.State == current
+                    && DateTime.UtcNow - published.PublishedAt < StreamRepublishInterval)
+                    return;
+
+                ILiveBotUser? user = await GetUserById(e.Stream.UserId);
+                if (user == null)
+                {
+                    _logger.LogWarning("Could not find user {UserId} for update event", e.Stream.UserId);
+                    return;
+                }
+
+                ILiveBotGame game = await GetGame(e.Stream.GameId);
+                ILiveBotStream stream = new TwitchStream(BaseURL, ServiceType, e.Stream, user, game);
+
+                if (await PublishStreamUpdate(stream))
+                    _publishedStreamState[e.Stream.UserId] = (current, DateTime.UtcNow);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(exception: ex, message: "Error handling {ServiceType} stream update for {UserId}", ServiceType, e.Stream?.UserId);
+            }
         }
 
         public async void Monitor_OnStreamOffline(object? sender, OnStreamOfflineArgs e)
         {
-            if (!IsWatcher) return;
-            ILiveBotUser? user = await GetUserById(e.Stream.UserId);
-            if (user == null) return;
-            ILiveBotGame game = await GetGame(e.Stream.GameId);
-            ILiveBotStream stream = new TwitchStream(BaseURL, ServiceType, e.Stream, user, game);
-            await PublishStreamOffline(stream);
+            try
+            {
+                if (!IsWatcher) return;
+
+                _publishedStreamState.TryRemove(e.Stream.UserId, out _);
+
+                ILiveBotUser? user = await GetUserById(e.Stream.UserId);
+                if (user == null)
+                {
+                    _logger.LogWarning("Could not find user {UserId} for offline event", e.Stream.UserId);
+                    return;
+                }
+
+                ILiveBotGame game = await GetGame(e.Stream.GameId);
+                ILiveBotStream stream = new TwitchStream(BaseURL, ServiceType, e.Stream, user, game);
+
+                await PublishStreamOffline(stream);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(exception: ex, message: "Error handling {ServiceType} stream offline for {UserId}", ServiceType, e.Stream?.UserId);
+            }
         }
 
         #endregion Events
 
         #region API Calls
 
-        private async Task<Game?> API_GetGame(string gameId, int retryCount = 0)
+        /// <summary>
+        /// Runs a Twitch API call, retrying transient (5xx) and auth failures within one shared attempt budget.
+        /// Returns null once <see cref="ApiRetryCount"/> attempts have failed.
+        /// </summary>
+        private async Task<T?> CallTwitchAsync<T>(Func<Task<T?>> call, string operation) where T : class
         {
-            try
+            for (int attempt = 1; attempt <= ApiRetryCount; attempt++)
             {
-                await WaitForAuthUnlockAsync();
+                bool refreshAuth = false;
+                try
+                {
+                    await WaitForAuthUnlockAsync();
+                    return await call();
+                }
+                catch (Exception e) when (e is BadGatewayException || e is InternalServerErrorException)
+                {
+                    _logger.LogError(exception: e, message: "Error getting {ServiceType} {Operation}", ServiceType, operation);
+                }
+                catch (Exception e) when (e is InvalidCredentialException || e is BadScopeException)
+                {
+                    _logger.LogError(exception: e, message: "Error getting {ServiceType} {Operation}", ServiceType, operation);
+                    refreshAuth = true;
+                }
+
+                // No point refreshing credentials or sleeping when there is no attempt left to use them.
+                if (attempt == ApiRetryCount) break;
+
+                if (refreshAuth)
+                {
+                    try
+                    {
+                        await UpdateAuth(force: true);
+                    }
+                    catch (Exception e)
+                    {
+                        // Callers only handle a null result, so a failed refresh spends the attempt instead of escaping.
+                        _logger.LogError(exception: e, message: "Unable to refresh {ServiceType} auth while getting {Operation}", ServiceType, operation);
+                    }
+                }
+                await Task.Delay(RetryDelay);
+            }
+            return null;
+        }
+
+        private Task<Game?> API_GetGame(string gameId)
+        {
+            return CallTwitchAsync<Game>(async () =>
+            {
                 var gameIDs = new List<string> { gameId };
                 GetGamesResponse games = await API.Helix.Games.GetGamesAsync(gameIds: gameIDs).ConfigureAwait(false);
                 return games.Games.FirstOrDefault(i => i.Id == gameId);
-            }
-            catch (Exception e) when (e is BadGatewayException || e is InternalServerErrorException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} Game", ServiceType);
-                if (retryCount <= ApiRetryCount)
-                {
-                    await Task.Delay(RetryDelay);
-                    return await API_GetGame(gameId, retryCount + 1);
-                }
-                return null;
-            }
-            catch (Exception e) when (e is InvalidCredentialException || e is BadScopeException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} Game", ServiceType);
-                await UpdateAuth(force: true);
-                await Task.Delay(RetryDelay);
-                return await API_GetGame(gameId);
-            }
+            }, "Game");
         }
 
-        private async Task<User?> API_GetUserByLogin(string username, int retryCount = 0)
+        private Task<User?> API_GetUserByLogin(string username)
         {
-            try
+            return CallTwitchAsync<User>(async () =>
             {
-                await WaitForAuthUnlockAsync();
                 var usernameList = new List<string> { username.ToLower() };
                 GetUsersResponse apiUser = await API.Helix.Users.GetUsersAsync(logins: usernameList).ConfigureAwait(false);
-                return apiUser.Users.FirstOrDefault(i => i.Login == username);
-            }
-            catch (Exception e) when (e is BadGatewayException || e is InternalServerErrorException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} User by Login", ServiceType);
-                if (retryCount <= ApiRetryCount)
-                {
-                    await Task.Delay(RetryDelay);
-                    return await API_GetUserByLogin(username, retryCount + 1);
-                }
-                return null;
-            }
-            catch (Exception e) when (e is InvalidCredentialException || e is BadScopeException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} User by Login", ServiceType);
-                await UpdateAuth(force: true);
-                await Task.Delay(RetryDelay);
-                return await API_GetUserByLogin(username);
-            }
+                return apiUser.Users.FirstOrDefault(i => string.Equals(i.Login, username, StringComparison.OrdinalIgnoreCase));
+            }, "User by Login");
         }
 
-        private async Task<User?> API_GetUserById(string userId, int retryCount = 0)
+        private Task<User?> API_GetUserById(string userId)
         {
-            try
+            return CallTwitchAsync<User>(async () =>
             {
-                await WaitForAuthUnlockAsync();
                 var userIdList = new List<string> { userId };
                 GetUsersResponse apiUser = await API.Helix.Users.GetUsersAsync(ids: userIdList).ConfigureAwait(false);
                 return apiUser.Users.FirstOrDefault(i => i.Id == userId);
-            }
-            catch (Exception e) when (e is BadGatewayException || e is InternalServerErrorException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} User by Id", ServiceType);
-                if (retryCount <= ApiRetryCount)
-                {
-                    await Task.Delay(RetryDelay);
-                    return await API_GetUserById(userId, retryCount + 1);
-                }
-                return null;
-            }
-            catch (Exception e) when (e is InvalidCredentialException || e is BadScopeException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} User by Id", ServiceType);
-                await UpdateAuth(force: true);
-                await Task.Delay(RetryDelay);
-                return await API_GetUserById(userId);
-            }
+            }, "User by Id");
         }
 
-        private async Task<GetUsersResponse?> API_GetUsersById(List<string> userIdList, int retryCount = 0)
+        private Task<GetUsersResponse?> API_GetUsersById(List<string> userIdList)
         {
-            try
+            return CallTwitchAsync<GetUsersResponse>(async () =>
             {
-                await WaitForAuthUnlockAsync();
-                GetUsersResponse apiUsers = await API.Helix.Users.GetUsersAsync(ids: userIdList).ConfigureAwait(false);
-                return apiUsers;
-            }
-            catch (Exception e) when (e is BadGatewayException || e is InternalServerErrorException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} Users by Id", ServiceType);
-                if (retryCount <= ApiRetryCount)
-                {
-                    await Task.Delay(RetryDelay);
-                    return await API_GetUsersById(userIdList, retryCount + 1);
-                }
-                return null;
-            }
-            catch (Exception e) when (e is InvalidCredentialException || e is BadScopeException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} Users by Id", ServiceType);
-                await UpdateAuth(force: true);
-                await Task.Delay(RetryDelay);
-                return await API_GetUsersById(userIdList);
-            }
+                return await API.Helix.Users.GetUsersAsync(ids: userIdList).ConfigureAwait(false);
+            }, "Users by Id");
         }
 
-        private async Task<User?> API_GetUserByURL(string url, int retryCount = 0)
+        private Task<User?> API_GetUserByURL(string url)
         {
-            try
-            {
-                await WaitForAuthUnlockAsync();
-                string username = GetURLRegex(URLPattern).Match(url).Groups["username"].ToString().ToLower();
-                return await API_GetUserByLogin(username: username);
-            }
-            catch (Exception e) when (e is BadGatewayException || e is InternalServerErrorException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} User by URL", ServiceType);
-                if (retryCount <= ApiRetryCount)
-                {
-                    await Task.Delay(RetryDelay);
-                    return await API_GetUserByURL(url, retryCount + 1);
-                }
-                return null;
-            }
-            catch (Exception e) when (e is InvalidCredentialException || e is BadScopeException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} User by URL", ServiceType);
-                await UpdateAuth(force: true);
-                await Task.Delay(RetryDelay);
-                return await API_GetUserByURL(url);
-            }
+            return API_GetUserByLogin(username: GetLoginFromURL(url));
         }
 
-        private async Task<TwitchLibStreams.Stream?> API_GetStream(ILiveBotUser user, int retryCount = 0)
+        private string GetLoginFromURL(string url)
         {
-            try
+            return GetURLRegex(URLPattern).Match(url).Groups["username"].ToString().ToLower();
+        }
+
+        private Task<TwitchLibStreams.GetStreamsResponse?> API_GetStreamsByUserIds(List<string> userIdList)
+        {
+            return CallTwitchAsync<TwitchLibStreams.GetStreamsResponse>(async () =>
             {
-                await WaitForAuthUnlockAsync();
+                return await API.Helix.Streams.GetStreamsAsync(first: 100, userIds: userIdList, type: "live").ConfigureAwait(false);
+            }, "Streams by User Ids");
+        }
+
+        private Task<TwitchLibStreams.Stream?> API_GetStream(ILiveBotUser user)
+        {
+            return CallTwitchAsync<TwitchLibStreams.Stream>(async () =>
+            {
                 var userIds = new List<string>
                 {
                     user.Id
                 };
                 var streams = await API.Helix.Streams.GetStreamsAsync(type: "live", userIds: userIds);
                 return streams.Streams.Where(i => i.UserId == user.Id).FirstOrDefault();
-            }
-            catch (Exception e) when (e is BadGatewayException || e is InternalServerErrorException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} Stream", ServiceType);
-                if (retryCount <= ApiRetryCount)
-                {
-                    await Task.Delay(RetryDelay);
-                    return await API_GetStream(user, retryCount + 1);
-                }
-                return null;
-            }
-            catch (Exception e) when (e is InvalidCredentialException || e is BadScopeException)
-            {
-                _logger.LogError(exception: e, message: "Error getting {ServiceType} Stream", ServiceType);
-                await UpdateAuth(force: true);
-                await Task.Delay(RetryDelay);
-                return await API_GetStream(user);
-            }
+            }, "Stream");
         }
 
         #endregion API Calls
@@ -334,12 +372,12 @@ namespace LiveBot.Watcher.Twitch
         /// <returns></returns>
         private async Task WaitForAuthUnlockAsync()
         {
-            bool authLocked;
-            do
+            // The auth lock expires after 30 seconds, so a longer wait means refreshes are queuing back to back.
+            // Proceeding lets the API call fail on credentials and go through the normal refresh path.
+            if (!await _cache.WaitForUnlockAsync(recordId: _authCacheName, waitTimeout: TimeSpan.FromSeconds(30)))
             {
-                authLocked = await _cache.CheckForLockAsync(recordId: _authCacheName);
+                _logger.LogWarning("Timed out waiting for the {ServiceType} auth lock to be released, proceeding", ServiceType);
             }
-            while (authLocked);
         }
 
         private static IEnumerable<List<T>> SplitList<T>(List<T> locations, int nSize = 30)
@@ -355,7 +393,15 @@ namespace LiveBot.Watcher.Twitch
             var auth = await _cache.GetRecordAsync<TwitchAuth>(recordId: _authCacheName);
             if (auth is null || auth.Expired || auth.ExpiresAt <= DateTime.UtcNow)
             {
-                var tempAuth = await _work.AuthRepository.SingleOrDefaultAsync(i => i.ServiceType == ServiceType && i.ClientId == ClientId && i.Expired == false);
+                await using var work = _factory.Create();
+                // A refresh adds the new row before expiring the old one, so two active rows can briefly coexist.
+                var tempAuth = await work.AuthRepository.FirstOrderedAsync(i => i.ServiceType == ServiceType && i.ClientId == ClientId && i.Expired == false, i => i.ExpiresAt);
+
+                // Refreshing needs the refresh token from an existing row, so a missing row cannot be recovered here.
+                if (tempAuth is null)
+                {
+                    throw new InvalidOperationException($"No active auth found for {ServiceType} with Client Id {ClientId}");
+                }
 
                 auth = new TwitchAuth
                 {
@@ -374,7 +420,9 @@ namespace LiveBot.Watcher.Twitch
                 {
                     // if it's already expired, or is not set add 1 minutes (probably refreshing anyways)
                     auth.ExpiresAt = DateTime.UtcNow.AddMinutes(1);
-                    await _work.AuthRepository.UpdateAsync(auth);
+                    // tempAuth is tracked by this unit of work, so attaching the auth copy with the same key would throw.
+                    tempAuth.ExpiresAt = auth.ExpiresAt;
+                    await work.AuthRepository.UpdateAsync(tempAuth);
                 }
 
                 if (auth.ExpiresAt > DateTime.UtcNow)
@@ -394,26 +442,44 @@ namespace LiveBot.Watcher.Twitch
             var activeAuth = await GetAuthAsync();
             if (AccessToken != activeAuth.AccessToken)
                 AccessToken = activeAuth.AccessToken;
+            Interlocked.Exchange(ref _authExpiresAtTicks, activeAuth.ExpiresAt.Ticks);
             return activeAuth;
         }
 
         public async Task UpdateAuth(bool force = false)
         {
-            _logger.LogInformation(message: "Updating Auth for {ServiceType} with Client Id {ClientId}", ServiceType, ClientId);
+            try
+            {
+                await UpdateAuthCore(force);
+            }
+            catch
+            {
+                Interlocked.Increment(ref _consecutiveAuthFailures);
+                throw;
+            }
+        }
+
+        private async Task UpdateAuthCore(bool force)
+        {
+            _logger.LogDebug(message: "Updating Auth for {ServiceType} with Client Id {ClientId}", ServiceType, ClientId);
             if (!IsWatcher)
             {
                 try
                 {
                     var activeAuth = await GetAndSetActiveAuth();
-                    _logger.LogInformation(message: "Successfully set AccessToken for {ServiceType} with Client Id {ClientId} to active auth", ServiceType, ClientId);
+                    _logger.LogDebug(message: "Successfully set AccessToken for {ServiceType} with Client Id {ClientId} to active auth", ServiceType, ClientId);
 
                     // Trigger it 5 minutes before expiration time to be safe
                     var timeToExpire = activeAuth.ExpiresAt - DateTime.UtcNow;
                     SetupAuthTimer(timeToExpire);
+                    Interlocked.Exchange(ref _consecutiveAuthFailures, 0);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(exception: ex, message: "Unable to update AccessToken for {ServiceType} with Client Id {ClientId}", ServiceType, ClientId);
+                    // This branch swallows the failure, so the UpdateAuth wrapper never sees it to count it.
+                    Interlocked.Increment(ref _consecutiveAuthFailures);
+                    _logger.LogError(exception: ex, message: "Unable to update AccessToken for {ServiceType} with Client Id {ClientId}, retrying in {RetryDelay}", ServiceType, ClientId, AuthRetryDelay);
+                    StartAuthTimer(AuthRetryDelay);
                 }
             }
             else
@@ -427,13 +493,18 @@ namespace LiveBot.Watcher.Twitch
 
                 if (oldAuth.Expired || oldAuth.ExpiresAt <= DateTime.UtcNow || force)
                 {
-                    do
+                    // Hold the lock for a maximum of 30 seconds, and wait at most as long for another refresh to finish.
+                    obtainedLock = await _cache.AcquireLockAsync(recordId: _authCacheName, identifier: lockGuid, lockExpiry: TimeSpan.FromSeconds(30), waitTimeout: TimeSpan.FromSeconds(30));
+                    if (!obtainedLock)
                     {
-                        // Obtain a lock for a maximum of 30 seconds
-                        obtainedLock = await _cache.ObtainLockAsync(recordId: _authCacheName, identifier: lockGuid, expiryTime: TimeSpan.FromSeconds(30));
+                        // Another refresh, in this or another process, holds the lock; the token it stores is picked up
+                        // by GetAndSetActiveAuth below.
+                        _logger.LogWarning("Timed out waiting for the {ServiceType} auth lock, skipping refresh", ServiceType);
                     }
-                    while (!obtainedLock);
+                }
 
+                if (obtainedLock)
+                {
                     try
                     {
                         oldAuth = await GetAuthAsync();
@@ -447,23 +518,24 @@ namespace LiveBot.Watcher.Twitch
                                 newAuth.ExpiresAt = DateTime.UtcNow.AddSeconds(1800);
                             }
 
-                            await _work.AuthRepository.AddOrUpdateAsync(newAuth, i => i.ServiceType == ServiceType && i.ClientId == ClientId && i.AccessToken == newAuth.AccessToken);
+                            await using var work = _factory.Create();
+                            await work.AuthRepository.AddOrUpdateAsync(newAuth, i => i.ServiceType == ServiceType && i.ClientId == ClientId && i.AccessToken == newAuth.AccessToken);
 
                             var timeToExpire = newAuth.ExpiresAt - DateTime.UtcNow;
                             await _cache.SetRecordAsync<TwitchAuth>(recordId: _authCacheName, data: newAuth, expiryTime: timeToExpire.Duration());
 
                             oldAuth.Expired = true;
-                            await _work.AuthRepository.AddOrUpdateAsync(oldAuth, i => i.ServiceType == ServiceType && i.ClientId == ClientId && i.AccessToken == oldAuth.AccessToken);
+                            await work.AuthRepository.AddOrUpdateAsync(oldAuth, i => i.ServiceType == ServiceType && i.ClientId == ClientId && i.AccessToken == oldAuth.AccessToken);
                             AccessToken = newAuth.AccessToken;
 
-                            _logger.LogDebug(message: "{ServiceType} Expiration time: {ExpirationSeconds}", refreshResponse.ExpiresIn < 1800 ? 1800 : refreshResponse.ExpiresIn);
+                            _logger.LogDebug("{ServiceType} Expiration time: {ExpirationSeconds}", ServiceType, refreshResponse.ExpiresIn < 1800 ? 1800 : refreshResponse.ExpiresIn);
 
                             // Force all other tokens to be expired
-                            var oldAuths = await _work.AuthRepository.FindAsync(i => i.ServiceType == ServiceType && i.ClientId == ClientId && i.Expired == false && i.AccessToken != newAuth.AccessToken);
+                            var oldAuths = await work.AuthRepository.FindAsync(i => i.ServiceType == ServiceType && i.ClientId == ClientId && i.Expired == false && i.AccessToken != newAuth.AccessToken);
                             foreach (var auth in oldAuths)
                             {
                                 auth.Expired = true;
-                                await _work.AuthRepository.UpdateAsync(auth);
+                                await work.AuthRepository.UpdateAsync(auth);
                             }
                         }
                     }
@@ -475,71 +547,121 @@ namespace LiveBot.Watcher.Twitch
                 var tempAuth = await GetAndSetActiveAuth();
                 // Trigger it at expiration time to be safe
                 SetupAuthTimer(tempAuth.ExpiresAt - DateTime.UtcNow);
+                Interlocked.Exchange(ref _consecutiveAuthFailures, 0);
             }
         }
 
         private void SetupAuthTimer(TimeSpan timeSpan)
         {
-            RefreshAuthTimer?.Stop();
+            // A refresh only happens once the token has expired, so a longer floor would leave the monitor polling
+            // with a dead token. A refreshed token lives at least 30 minutes, so this cannot spin.
+            if (timeSpan < AuthRetryDelay)
+                timeSpan = AuthRetryDelay;
 
-            if (timeSpan.TotalSeconds < 1800)
-                timeSpan = TimeSpan.FromSeconds(1800);
+            StartAuthTimer(timeSpan);
+        }
+
+        private void StartAuthTimer(TimeSpan timeSpan)
+        {
+            RefreshAuthTimer?.Dispose();
 
             RefreshAuthTimer = new System.Timers.Timer(timeSpan.Duration().TotalMilliseconds)
             {
                 AutoReset = false
             };
-            RefreshAuthTimer.Elapsed += async (sender, e) => await UpdateAuth();
+            RefreshAuthTimer.Elapsed += (_, _) => FireAndLog(RefreshAuthFromTimer, nameof(UpdateAuth));
             RefreshAuthTimer.Start();
+        }
+
+        private async Task RefreshAuthFromTimer()
+        {
+            try
+            {
+                await UpdateAuth();
+            }
+            catch (Exception ex)
+            {
+                // A failed refresh never reaches SetupAuthTimer, so without this nothing would try again.
+                _logger.LogError(exception: ex, message: "Unable to refresh {ServiceType} auth, retrying in {RetryDelay}", ServiceType, AuthRetryDelay);
+                StartAuthTimer(AuthRetryDelay);
+            }
         }
 
         public async Task UpdateUsers()
         {
+            // Skip rather than queue: the hourly tick and a retry must not run side by side.
+            if (!await _userUpdateLock.WaitAsync(0)) return;
+
+            bool failed = false;
             try
             {
+                await using var work = _factory.Create();
                 foreach (List<string> userIds in SplitList(Monitor.ChannelsToMonitor, nSize: 100))
                 {
                     GetUsersResponse? users = await API_GetUsersById(userIds);
-                    if (users == null) continue;
+                    if (users == null)
+                    {
+                        failed = true;
+                        _logger.LogWarning(message: "No response updating a batch of {ServiceType} users", ServiceType);
+                        continue;
+                    }
+                    var twitchUsers = new List<TwitchUser>();
                     foreach (User user in users.Users)
                     {
                         var twitchUser = new TwitchUser(BaseURL, ServiceType, user);
-                        if (_userCache.ContainsKey(user.Id))
-                        {
-                            _userCache[user.Id] = twitchUser;
-                        }
-                        else
-                        {
-                            _userCache.TryAdd(user.Id, twitchUser);
-                        }
-                        await _cache.SetListItemAsync<TwitchUser>(recordId: _userCacheName, fieldName: twitchUser.Id, data: twitchUser);
-                        try
-                        {
-                            StreamUser streamUser = await _work.UserRepository.SingleOrDefaultAsync(i => i.ServiceType == ServiceType && i.SourceID == user.Id);
-                            streamUser.Username = twitchUser.Username;
-                            streamUser.DisplayName = twitchUser.DisplayName;
-                            streamUser.AvatarURL = twitchUser.AvatarURL;
-                            streamUser.ProfileURL = twitchUser.ProfileURL;
+                        _userCache[user.Id] = twitchUser;
+                        twitchUsers.Add(twitchUser);
+                    }
 
-                            await _work.UserRepository.AddOrUpdateAsync(streamUser, (i => i.ServiceType == streamUser.ServiceType && i.SourceID == streamUser.SourceID));
-                        }
-                        catch (Exception e)
-                        {
-                            _logger.LogError(exception: e, message: "Error updating user {ServiceType} {Username}", ServiceType, twitchUser.Username);
-                        }
+                    await _cache.SetListItemsAsync<TwitchUser>(
+                        recordId: _userCacheName,
+                        items: twitchUsers.Select(u => new KeyValuePair<string, TwitchUser>(u.Id, u)));
+
+                    try
+                    {
+                        await work.UserRepository.UpdateProfilesAsync(ServiceType, twitchUsers);
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogError(exception: e, message: "Error updating a batch of {ServiceType} users", ServiceType);
                     }
                 }
             }
             catch (Exception e)
             {
-                SetupUserTimer(1);
+                failed = true;
                 _logger.LogError(exception: e, message: "Error updating {ServiceType} users", ServiceType);
+            }
+            finally
+            {
+                // Retry state changes while the lock is held so overlapping runs cannot dispose or reschedule each other's timer.
+                try
+                {
+                    if (failed)
+                    {
+                        ScheduleUserRetry();
+                    }
+                    else
+                    {
+                        // A successful run makes any pending retry redundant.
+                        Interlocked.Exchange(ref _userRetryAttempts, 0);
+                        Interlocked.Exchange(ref _userRetryTimer, null)?.Dispose();
+                    }
+                }
+                catch (Exception e)
+                {
+                    _logger.LogError(exception: e, message: "Error updating retry state for {ServiceType} users", ServiceType);
+                }
+                finally
+                {
+                    _userUpdateLock.Release();
+                }
             }
         }
 
         private void SetupUserTimer(double minutes = 60)
         {
-            RefreshUsersTimer?.Stop();
+            RefreshUsersTimer?.Dispose();
 
             RefreshUsersTimer = new System.Timers.Timer()
             {
@@ -547,21 +669,45 @@ namespace LiveBot.Watcher.Twitch
                 Enabled = true,
                 Interval = TimeSpan.FromMinutes(minutes).TotalMilliseconds
             };
-            RefreshUsersTimer.Elapsed += async (sender, e) => await UpdateUsers();
+            RefreshUsersTimer.Elapsed += (_, _) => FireAndLog(UpdateUsers, nameof(UpdateUsers));
+        }
+
+        // One-shot so the hourly RefreshUsersTimer keeps its interval; a failed retry schedules the next one itself.
+        private void ScheduleUserRetry()
+        {
+            // No attempt limit so recovery is picked up during long outages; the 30 minute cap bounds the wait.
+            int attempt = Interlocked.Increment(ref _userRetryAttempts);
+            int backoffMinutes = Math.Min(1 << Math.Min(attempt - 1, 5), 30);
+            TimeSpan delay = TimeSpan.FromMinutes(backoffMinutes) + TimeSpan.FromSeconds(Random.Shared.Next(0, 11));
+
+            var retryTimer = new System.Timers.Timer(delay.TotalMilliseconds)
+            {
+                AutoReset = false
+            };
+            retryTimer.Elapsed += (_, _) => FireAndLog(UpdateUsers, nameof(UpdateUsers));
+            Interlocked.Exchange(ref _userRetryTimer, retryTimer)?.Dispose();
+            retryTimer.Start();
         }
 
         public async void ClearCache(object? sender, ElapsedEventArgs? e)
         {
-            _userCache.Clear();
-            await _cache.DeleteListAsync(recordId: _userCacheName);
+            try
+            {
+                _userCache.Clear();
+                await _cache.DeleteListAsync(recordId: _userCacheName);
 
-            _gameCache.Clear();
-            await _cache.DeleteListAsync(recordId: _gameCacheName);
+                _gameCache.Clear();
+                await _cache.DeleteListAsync(recordId: _gameCacheName);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(exception: ex, message: "Error clearing {ServiceType} caches", ServiceType);
+            }
         }
 
         private void SetupCacheTimer()
         {
-            ClearCacheTimer?.Stop();
+            ClearCacheTimer?.Dispose();
             ClearCacheTimer = new System.Timers.Timer()
             {
                 AutoReset = true,
@@ -573,56 +719,74 @@ namespace LiveBot.Watcher.Twitch
 
         private async Task RefreshMonitoredUsers()
         {
-            var streamsubscriptions = await _work.SubscriptionRepository.FindAsync(i => i.User.ServiceType == ServiceType);
-            var channelList = streamsubscriptions.Select(i => i.User.SourceID).Distinct().ToList();
+            List<string> channelList;
+            await using (var work = _factory.Create())
+            {
+                channelList = await work.SubscriptionRepository.GetMonitoredSourceIdsAsync(ServiceType);
+            }
 
             if (channelList.Count == 0)
                 // Add myself so startup doesn't fail if there's no users in the database
                 channelList.Add("22812120");
             Monitor.SetChannelsById(channelList);
+
+            // TwitchLib keeps a dropped channel's live entry, so a resubscribe while live arrives as an update, not an online.
+            var monitored = channelList.ToHashSet();
+            foreach (string userId in _publishedStreamState.Keys)
+            {
+                if (!monitored.Contains(userId))
+                    _publishedStreamState.TryRemove(userId, out _);
+            }
         }
 
         private void SetupRefreshMonitoredUsers(double minutes = 1) => SetupRefreshMonitoredUsers(timeSpan: TimeSpan.FromMinutes(minutes));
 
         private void SetupRefreshMonitoredUsers(TimeSpan timeSpan)
         {
-            RefreshMonitoredUsersTimer?.Stop();
+            RefreshMonitoredUsersTimer?.Dispose();
             RefreshMonitoredUsersTimer = new System.Timers.Timer()
             {
                 AutoReset = true,
                 Enabled = true,
                 Interval = timeSpan.TotalMilliseconds
             };
-            RefreshMonitoredUsersTimer.Elapsed += async (sender, e) => await RefreshMonitoredUsers();
+            RefreshMonitoredUsersTimer.Elapsed += (_, _) => FireAndLog(RefreshMonitoredUsers, nameof(RefreshMonitoredUsers));
         }
 
         #endregion Misc Functions
 
         #region Messaging Implementation
 
-        public async Task PublishStreamOnline(ILiveBotStream stream)
+        public async Task<bool> PublishStreamOnline(ILiveBotStream stream)
         {
             try
             {
                 await _bus.Publish(new TwitchStreamOnline { Stream = stream });
+                return true;
             }
             catch (Exception e)
             {
                 _logger.LogError(exception: e, message: "Error trying to publish {ServiceType} StreamOnline", ServiceType);
+                return false;
             }
         }
 
-        public async Task PublishStreamUpdate(ILiveBotStream stream)
+        public async Task<bool> PublishStreamUpdate(ILiveBotStream stream)
         {
             try
             {
                 await _bus.Publish(new TwitchStreamUpdate { Stream = stream });
+                return true;
             }
             catch (Exception e)
             {
                 _logger.LogError(exception: e, message: "Error trying to publish {ServiceType} StreamUpdate", ServiceType);
+                return false;
             }
         }
+
+        private static PublishedStreamState ToPublishedState(TwitchLibStreams.Stream stream) =>
+            new PublishedStreamState(stream.Id, stream.Title, stream.GameId);
 
         public async Task PublishStreamOffline(ILiveBotStream stream)
         {
@@ -644,7 +808,15 @@ namespace LiveBot.Watcher.Twitch
         public override async Task StartAsync(bool IsWatcher = false)
         {
             this.IsWatcher = IsWatcher;
-            await UpdateAuth();
+            try
+            {
+                await UpdateAuth();
+            }
+            catch (Exception ex) when (IsWatcher)
+            {
+                _logger.LogCritical(exception: ex, message: "The {ServiceType} watcher requires an active auth token for Client Id {ClientId} and cannot start without one", ServiceType, ClientId);
+                throw;
+            }
             if (IsWatcher)
             {
                 await RefreshMonitoredUsers();
@@ -652,7 +824,56 @@ namespace LiveBot.Watcher.Twitch
                 SetupCacheTimer();
                 SetupRefreshMonitoredUsers();
 
+                // Perform startup catch-up before starting the monitor
+                await PerformStartupCatchup();
+
                 await Task.Run(Monitor.Start);
+                Interlocked.Exchange(ref _monitorStartedAtTicks, DateTime.UtcNow.Ticks);
+            }
+        }
+
+        /// <summary>
+        /// Performs startup catch-up to check for streams that changed state while the watcher was offline
+        /// </summary>
+        private async Task PerformStartupCatchup()
+        {
+            try
+            {
+                _logger.LogInformation("Starting startup catch-up for {ServiceType}", ServiceType);
+
+                // Get all users that have subscriptions
+                List<string> distinctSourceIds;
+                await using (var work = _factory.Create())
+                {
+                    distinctSourceIds = await work.SubscriptionRepository.GetMonitoredSourceIdsAsync(ServiceType);
+                }
+
+                if (distinctSourceIds.Count == 0)
+                {
+                    _logger.LogInformation("No users to catch up for {ServiceType}", ServiceType);
+                    return;
+                }
+
+                var liveBotUsers = await GetUsersByIds(distinctSourceIds);
+
+                if (liveBotUsers.Any())
+                {
+                    // Publish startup catch-up request
+                    var catchupRequest = new TwitchStartupCatchup
+                    {
+                        ServiceType = ServiceType,
+                        StreamUsers = liveBotUsers
+                    };
+
+                    await _bus.Publish(catchupRequest);
+                    _logger.LogInformation("Published startup catch-up request for {UserCount} users on {ServiceType}",
+                        liveBotUsers.Count, ServiceType);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error during startup catch-up for {ServiceType}", ServiceType);
+                // Don't throw - we don't want to prevent the watcher from starting
             }
         }
 
@@ -668,16 +889,19 @@ namespace LiveBot.Watcher.Twitch
                 game = await API_GetGame(gameId);
             }
             var twitchGame = new TwitchGame(BaseURL, ServiceType, game);
-            await _cache.SetListItemAsync<TwitchGame>(recordId: _gameCacheName, fieldName: gameId, data: twitchGame);
+            // API_GetGame returns null after exhausting retries, so caching a null result would pin a placeholder until ClearCache.
+            if (game is not null || string.IsNullOrWhiteSpace(gameId))
+            {
+                await _cache.SetListItemAsync<TwitchGame>(recordId: _gameCacheName, fieldName: gameId, data: twitchGame);
+            }
             return twitchGame;
         }
 
         /// <inheritdoc/>
         public override async Task<ILiveBotStream?> GetStream(ILiveBotUser user)
         {
-            if (!Monitor.LiveStreams.ContainsKey(user.Id))
+            if (!Monitor.LiveStreams.TryGetValue(user.Id, out TwitchLibStreams.Stream? stream))
                 return null;
-            TwitchLibStreams.Stream stream = Monitor.LiveStreams[user.Id];
             ILiveBotGame game = await GetGame(stream.GameId);
             return new TwitchStream(BaseURL, ServiceType, stream, user, game);
         }
@@ -685,9 +909,8 @@ namespace LiveBot.Watcher.Twitch
         /// <inheritdoc/>
         public override async Task<ILiveBotStream?> GetStream(string userId)
         {
-            if (!Monitor.LiveStreams.ContainsKey(userId))
+            if (!Monitor.LiveStreams.TryGetValue(userId, out TwitchLibStreams.Stream? stream))
                 return null;
-            TwitchLibStreams.Stream stream = Monitor.LiveStreams[userId];
             ILiveBotUser? user = await GetUser(userId: userId);
             ILiveBotGame? game = await GetGame(stream.GameId);
             if (user != null && game != null)
@@ -700,13 +923,101 @@ namespace LiveBot.Watcher.Twitch
         public override async Task<ILiveBotStream?> GetStream_Force(ILiveBotUser user)
         {
             TwitchLibStreams.Stream? stream;
-            if (Monitor.LiveStreams.ContainsKey(user.Id))
-                stream = Monitor.LiveStreams[user.Id];
-            else
+            if (!Monitor.LiveStreams.TryGetValue(user.Id, out stream))
                 stream = await API_GetStream(user);
             if (stream == null) return null;
             ILiveBotGame game = await GetGame(stream.GameId);
             return new TwitchStream(BaseURL, ServiceType, stream, user, game);
+        }
+
+        /// <summary>
+        /// Finds which of <paramref name="userIds"/> are live with one request per 100 ids, instead of one per user.
+        /// </summary>
+        /// <returns>
+        /// The live streams keyed by user id, and the ids whose lookup failed so callers do not treat them as offline.
+        /// </returns>
+        public async Task<(Dictionary<string, TwitchLibStreams.Stream> Live, HashSet<string> Failed)> GetLiveStreamsByUserIds(IReadOnlyCollection<string> userIds)
+        {
+            var live = new Dictionary<string, TwitchLibStreams.Stream>();
+            var failed = new HashSet<string>();
+            var toFetch = new List<string>();
+
+            foreach (string userId in userIds)
+            {
+                if (Monitor.LiveStreams.TryGetValue(userId, out TwitchLibStreams.Stream? known))
+                    live[userId] = known;
+                else
+                    toFetch.Add(userId);
+            }
+
+            foreach (List<string> chunk in SplitList(toFetch, nSize: 100))
+            {
+                TwitchLibStreams.GetStreamsResponse? response = null;
+                try
+                {
+                    response = await API_GetStreamsByUserIds(chunk);
+                }
+                catch (Exception e)
+                {
+                    _logger.LogError(exception: e, message: "Error getting a batch of {ServiceType} streams", ServiceType);
+                }
+
+                if (response == null)
+                {
+                    failed.UnionWith(chunk);
+                    continue;
+                }
+
+                foreach (TwitchLibStreams.Stream stream in response.Streams)
+                {
+                    live[stream.UserId] = stream;
+                }
+            }
+
+            return (live, failed);
+        }
+
+        /// <summary>
+        /// Gets users for <paramref name="userIds"/> from the Redis cache, fetching the misses from the API 100 at a time.
+        /// Ids that Twitch does not return are omitted.
+        /// </summary>
+        private async Task<List<ILiveBotUser>> GetUsersByIds(IReadOnlyCollection<string> userIds)
+        {
+            Dictionary<string, TwitchUser> users = await _cache.GetListItemsAsync<TwitchUser>(recordId: _userCacheName, fieldNames: userIds);
+
+            var fetched = new List<TwitchUser>();
+            foreach (List<string> chunk in SplitList(userIds.Where(id => !users.ContainsKey(id)).ToList(), nSize: 100))
+            {
+                try
+                {
+                    GetUsersResponse? response = await API_GetUsersById(chunk);
+                    if (response == null)
+                    {
+                        _logger.LogWarning("No response getting a batch of {ServiceType} users", ServiceType);
+                        continue;
+                    }
+
+                    foreach (User apiUser in response.Users)
+                    {
+                        var twitchUser = new TwitchUser(BaseURL, ServiceType, apiUser);
+                        users[twitchUser.Id] = twitchUser;
+                        fetched.Add(twitchUser);
+                    }
+                }
+                catch (Exception e)
+                {
+                    _logger.LogWarning(exception: e, message: "Error getting a batch of {ServiceType} users", ServiceType);
+                }
+            }
+
+            await _cache.SetListItemsAsync<TwitchUser>(
+                recordId: _userCacheName,
+                items: fetched.Select(u => new KeyValuePair<string, TwitchUser>(u.Id, u)));
+
+            return userIds
+                .Where(users.ContainsKey)
+                .Select(id => (ILiveBotUser)users[id])
+                .ToList();
         }
 
         /// <inheritdoc/>
@@ -727,22 +1038,35 @@ namespace LiveBot.Watcher.Twitch
         {
             User? apiUser;
 
-            if (username == null && userId == null && profileURL == null)
+            if (string.IsNullOrWhiteSpace(username) && string.IsNullOrWhiteSpace(userId) && string.IsNullOrWhiteSpace(profileURL))
                 return null;
 
-            var cachedUser = _userCache.Values.Where(i => i.Id == userId || i.Username?.ToLower() == username?.ToLower() || i.ProfileURL?.ToLower() == profileURL?.ToLower()).FirstOrDefault();
+            // An id is authoritative; falling back to username or URL could return a different user than the one requested.
+            if (!string.IsNullOrWhiteSpace(userId))
+            {
+                if (_userCache.TryGetValue(userId, out var cachedById))
+                    return cachedById;
+                var userById = await GetUserById(userId: userId);
+                if (userById != null)
+                    _userCache.TryAdd(userById.Id, userById);
+                return userById;
+            }
+
+            // Callers pass user-typed URLs (www., http, trailing slash) that never equal the built ProfileURL, so match on the login instead.
+            string? urlLogin = string.IsNullOrWhiteSpace(profileURL) ? null : GetLoginFromURL(profileURL);
+
+            // Only compare fields the caller supplied; otherwise a null argument matches a cached user whose field is also null.
+            var cachedUser = _userCache.Values.FirstOrDefault(i =>
+                (!string.IsNullOrWhiteSpace(username) && string.Equals(i.Username, username, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(urlLogin) && string.Equals(i.Username, urlLogin, StringComparison.OrdinalIgnoreCase)));
             if (cachedUser != null)
                 return cachedUser;
 
-            if (!string.IsNullOrEmpty(username))
+            if (!string.IsNullOrWhiteSpace(username))
             {
                 apiUser = await API_GetUserByLogin(username: username);
             }
-            else if (!string.IsNullOrEmpty(userId))
-            {
-                return await GetUserById(userId: userId);
-            }
-            else if (!string.IsNullOrEmpty(profileURL))
+            else if (!string.IsNullOrWhiteSpace(profileURL))
             {
                 apiUser = await API_GetUserByURL(url: profileURL);
             }

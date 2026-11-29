@@ -1,6 +1,6 @@
-﻿using Discord.WebSocket;
+﻿using System.Timers;
+using Discord.WebSocket;
 using LiveBot.Core.Repository.Interfaces;
-using System.Timers;
 
 namespace LiveBot.Discord.SlashCommands.DiscordStats
 {
@@ -8,14 +8,14 @@ namespace LiveBot.Discord.SlashCommands.DiscordStats
     {
         internal readonly ILogger<LiveBotStats> _logger;
         internal readonly DiscordShardedClient _discordClient;
-        internal readonly IUnitOfWork _work;
+        internal readonly IUnitOfWorkFactory _factory;
         internal System.Timers.Timer _timer;
 
         public LiveBotStats(ILogger<LiveBotStats> logger, DiscordShardedClient discordClient, IUnitOfWorkFactory factory)
         {
             _logger = logger;
             _discordClient = discordClient;
-            _work = factory.Create();
+            _factory = factory;
 
             TimeSpan timeSpan = TimeSpan.FromMinutes(5);
             _timer = new System.Timers.Timer(timeSpan.Duration().TotalMilliseconds)
@@ -39,11 +39,19 @@ namespace LiveBot.Discord.SlashCommands.DiscordStats
 
         public async void LogInformation(object? sender = null, ElapsedEventArgs? e = null)
         {
-            _logger.LogInformation(
-                "Current Stats: {GuildCount} {SubscriptionCount}",
-                _discordClient.Guilds.Count,
-                await _work.SubscriptionRepository.LongCountAsync()
-            );
+            try
+            {
+                await using var work = _factory.Create();
+                _logger.LogInformation(
+                    "Current Stats: {GuildCount} {SubscriptionCount}",
+                    _discordClient.Guilds.Count,
+                    await work.SubscriptionRepository.LongCountAsync()
+                );
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(exception: ex, message: "Error logging current stats");
+            }
         }
     }
 }

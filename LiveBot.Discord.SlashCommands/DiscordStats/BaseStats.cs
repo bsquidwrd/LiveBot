@@ -1,8 +1,8 @@
-﻿using Discord;
+﻿using System.Text;
+using System.Text.Json;
+using Discord;
 using Discord.WebSocket;
 using LiveBot.Core.Interfaces.Discord;
-using System.Text;
-using System.Text.Json;
 
 namespace LiveBot.Discord.SlashCommands.DiscordStats
 {
@@ -11,6 +11,12 @@ namespace LiveBot.Discord.SlashCommands.DiscordStats
     /// </summary>
     public abstract class BaseStats : IDiscordStats
     {
+        // Authorization is set per request, so this shared client's DefaultRequestHeaders must never be mutated.
+        private static readonly HttpClient SharedHttpClient = new()
+        {
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
         internal readonly ILogger<BaseStats> _logger;
         internal readonly IConfiguration _configuration;
         internal readonly DiscordShardedClient _discordClient;
@@ -68,7 +74,17 @@ namespace LiveBot.Discord.SlashCommands.DiscordStats
                 {
                     AutoReset = true
                 };
-                timer.Elapsed += async (sender, e) => await UpdateStats();
+                timer.Elapsed += async (sender, e) =>
+                {
+                    try
+                    {
+                        await UpdateStats();
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(exception: ex, message: "Error updating stats for {StatsSiteName}", SiteName);
+                    }
+                };
                 _timer = timer;
                 _timer.Start();
             }
@@ -101,28 +117,26 @@ namespace LiveBot.Discord.SlashCommands.DiscordStats
             if (apiKey == null)
                 return;
 
-            HttpClient httpClient = new()
-            {
-                Timeout = TimeSpan.FromSeconds(30)
-            };
-            SetAuthorization(httpClient, apiKey);
-
             var guilds = _discordClient.Guilds;
             var payload = new Dictionary<string, int>
             {
                 { GuildCountFieldName, guilds.Count }
             };
             var json = JsonSerializer.Serialize(payload);
-            var content = new StringContent(json, Encoding.UTF8, "application/json");
-
             var endpoint = UpdateUrl.Replace("{BotId}", _discordClient.CurrentUser.Id.ToString());
+            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+            SetAuthorization(request, apiKey);
+
             try
             {
-                var response = await httpClient.PostAsync(requestUri: endpoint, content: content);
+                using var response = await SharedHttpClient.SendAsync(request);
                 try
                 {
                     response.EnsureSuccessStatusCode();
-                    _logger.LogInformation(message: "Updated Guild Count for {StatsSiteName}: {GuildCount}", SiteName, guilds.Count);
+                    _logger.LogDebug(message: "Updated Guild Count for {StatsSiteName}: {GuildCount}", SiteName, guilds.Count);
                 }
                 catch (Exception ex)
                 {
@@ -136,12 +150,8 @@ namespace LiveBot.Discord.SlashCommands.DiscordStats
             {
                 _logger.LogError(exception: ex, message: "Unable to post to {StatsSiteName}", SiteName);
             }
-            finally
-            {
-                httpClient.Dispose();
-            }
         }
 
-        public abstract bool SetAuthorization(HttpClient httpClient, string apiKey);
+        public abstract bool SetAuthorization(HttpRequestMessage request, string apiKey);
     }
 }

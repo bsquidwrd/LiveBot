@@ -1,14 +1,15 @@
-﻿using Discord;
+﻿using System.Text.RegularExpressions;
+using Discord;
 using Discord.Interactions;
 using Discord.WebSocket;
 using LiveBot.Core.Cache;
 using LiveBot.Core.Repository.Interfaces;
 using LiveBot.Core.Repository.Interfaces.Monitor;
 using LiveBot.Discord.SlashCommands.DiscordStats;
+using LiveBot.Discord.SlashCommands.HealthChecks;
 using LiveBot.Repository;
 using LiveBot.Watcher.Twitch;
 using Serilog;
-using System.Text.RegularExpressions;
 
 namespace LiveBot.Discord.SlashCommands
 {
@@ -35,16 +36,18 @@ namespace LiveBot.Discord.SlashCommands
 
             builder.Host.UseSerilog((ctx, lc) =>
                 lc
-                    .MinimumLevel.Information()
+                    .MinimumLevel.Is(IsDebug ? Serilog.Events.LogEventLevel.Debug : Serilog.Events.LogEventLevel.Information)
+                    // Applied after the IsDebug default so a Serilog__MinimumLevel__* environment variable can raise or lower one component on a deployed service.
+                    .ReadFrom.Configuration(ctx.Configuration)
                     .WriteTo.Console(outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
                     .WriteTo.DatadogLogs(apiKey: apiKey, source: source, service: service, host: hostname, tags: tags)
                     .Enrich.FromLogContext()
             );
 
-            builder.Services.AddScoped<LiveBotDBContext>(_ => new LiveBotDBContext(builder.Configuration.GetValue<string>("connectionstring")));
-            var unitOfWorkFactory = new UnitOfWorkFactory(builder.Configuration);
-            builder.Services.AddSingleton<IUnitOfWorkFactory>(unitOfWorkFactory);
-            unitOfWorkFactory.Migrate();
+            builder.Services.AddLiveBotDatabase(builder.Configuration);
+            // MassTransit consumers and interaction modules each run in their own DI scope, so the scope
+            // bounds the unit of work to one message or command and disposes it afterwards.
+            builder.Services.AddScoped<IUnitOfWork>(services => services.GetRequiredService<IUnitOfWorkFactory>().Create());
 
             var discordConfig = new DiscordSocketConfig()
             {
@@ -70,6 +73,8 @@ namespace LiveBot.Discord.SlashCommands
                 LogLevel = LogSeverity.Info,
                 UseCompiledLambda = true,
                 DefaultRunMode = RunMode.Async,
+                // Modules take a scoped IUnitOfWork, which needs a scope per command to be disposed.
+                AutoServiceScopes = true,
             };
             builder.Services.AddSingleton(x => new InteractionService(x.GetRequiredService<DiscordShardedClient>(), interactionConfig));
             builder.Services.AddSingleton<InteractionHandler>();
@@ -81,8 +86,12 @@ namespace LiveBot.Discord.SlashCommands
             // Setup MassTransit
             builder.Services.AddLiveBotQueueing();
 
-            // Add Monitors
-            builder.Services.AddSingleton<ILiveBotMonitor, TwitchMonitor>();
+            // The health checks read the concrete monitor, so both registrations share one instance.
+            builder.Services.AddSingleton<TwitchMonitor>();
+            builder.Services.AddSingleton<ILiveBotMonitor>(services => services.GetRequiredService<TwitchMonitor>());
+            builder.Services.AddHostedService<MonitorStartupService>();
+
+            builder.Services.AddLiveBotHealthChecks();
 
             // Add Discord Stats
             builder.Services.AddHostedService<BotsForDiscord>();
@@ -99,28 +108,34 @@ namespace LiveBot.Discord.SlashCommands
         }
 
         /// <summary>
-        /// Starts the monitors
+        /// Applies database migrations
         /// </summary>
         /// <param name="app"></param>
         /// <returns></returns>
-        public static async Task<WebApplication> RegisterLiveBot(this WebApplication app)
+        public static WebApplication RegisterLiveBot(this WebApplication app)
         {
-            foreach (var monitor in app.Services.GetServices<ILiveBotMonitor>())
-            {
-                await monitor.StartAsync(IsWatcher: true);
-                app.Logger.LogInformation("Started {monitor} monitor", monitor.ServiceType);
-            }
+            // The context factory only exists once the container is built, and hosted services start after this.
+            app.Services.GetRequiredService<IUnitOfWorkFactory>().Migrate();
 
             return app;
         }
+
+        private static readonly Regex RateLimitTokenRegex = new(@"(interactions|webhooks)/(\d{16,20})/(?<token>[a-zA-Z0-9_-]{1,})(/|\?).*", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex RateLimitSnowflakeRegex = new(@"\d{16,20}", RegexOptions.Compiled);
 
         private static Task LogRateLimitInfo(IRateLimitInfo info)
         {
             if (info != null)
             {
+                var level = info.IsGlobal || info.Remaining == 0
+                    ? Serilog.Events.LogEventLevel.Information
+                    : Serilog.Events.LogEventLevel.Debug;
+
+                if (!Log.Logger.IsEnabled(level))
+                    return Task.CompletedTask;
+
                 var endpoint = info.Endpoint;
-                var pattern = new Regex(@"(interactions|webhooks)/(\d{16,20})/(?<token>[a-zA-Z0-9_-]{1,})(/|\?).*", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-                var matches = pattern.Match(endpoint);
+                var matches = RateLimitTokenRegex.Match(endpoint);
                 if (matches.Success)
                 {
                     var endpointToken = matches.Groups["token"].Value;
@@ -128,9 +143,10 @@ namespace LiveBot.Discord.SlashCommands
                         endpoint = endpoint.Replace(endpointToken, ":token");
                 }
 
-                endpoint = Regex.Replace(endpoint ?? "invalid", @"\d{16,20}", ":id");
+                endpoint = RateLimitSnowflakeRegex.Replace(endpoint ?? "invalid", ":id");
 
-                Log.Logger.Information(
+                Log.Logger.Write(
+                    level,
                     "Rate Limit Information: {IsGlobal} {Limit} {Remaining} {Reset} {ResetAfter} {Bucket} {Lag} {Endpoint}",
                     info.IsGlobal,
                     info.Limit,

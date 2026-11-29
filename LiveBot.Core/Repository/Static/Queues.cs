@@ -29,5 +29,7 @@ namespace LiveBot.Core.Repository.Static
         public static readonly string StreamOnlineQueueName = "streamonline";
         public static readonly string StreamUpdateQueueName = "streamupdate";
         public static readonly string StreamOfflineQueueName = "streamoffline";
+
+        public static readonly string TwitchStartupCatchup = "twitch-startup-catchup";
     }
 }

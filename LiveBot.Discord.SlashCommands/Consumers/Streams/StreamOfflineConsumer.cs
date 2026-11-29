@@ -3,25 +3,24 @@ using Discord.Net;
 using Discord.WebSocket;
 using LiveBot.Core.Contracts;
 using LiveBot.Core.Repository.Interfaces;
+using LiveBot.Core.Repository.Interfaces.Monitor;
 using LiveBot.Core.Repository.Models.Streams;
 using MassTransit;
-using System.Linq.Expressions;
 
 namespace LiveBot.Discord.SlashCommands.Consumers.Streams
 {
-    public class StreamOfflineConsumer : IConsumer<IStreamOffline>
+    public class StreamOfflineConsumer : BaseStreamConsumer, IConsumer<IStreamOffline>
     {
-        private readonly DiscordShardedClient _client;
-        private readonly IUnitOfWork _work;
-        private readonly IBus _bus;
-        private readonly ILogger<StreamOfflineConsumer> _logger;
+        private readonly ILogger<StreamOfflineConsumer> _streamOfflineLogger;
 
-        public StreamOfflineConsumer(DiscordShardedClient client, IUnitOfWorkFactory factory, IBus bus, ILogger<StreamOfflineConsumer> logger)
+        public StreamOfflineConsumer(
+            DiscordShardedClient client,
+            IUnitOfWork work,
+            IBus bus,
+            ILogger<StreamOfflineConsumer> logger)
+            : base(client, work, bus, logger)
         {
-            _client = client;
-            _work = factory.Create();
-            _bus = bus;
-            _logger = logger;
+            _streamOfflineLogger = logger;
         }
 
         public async Task Consume(ConsumeContext<IStreamOffline> context)
@@ -29,110 +28,165 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Streams
             var stream = context.Message.Stream;
             var user = stream.User;
 
-            var streamUser = await _work.UserRepository.SingleOrDefaultAsync(i => i.ServiceType == stream.ServiceType && i.SourceID == user.Id);
-            var streamSubscriptions = await _work.SubscriptionRepository.FindAsync(i => i.User == streamUser);
-
-            if (!streamSubscriptions.Any())
+            var streamUser = await GetStreamUserAsync(stream.ServiceType, user.Id);
+            if (streamUser == null)
+            {
+                _streamOfflineLogger.LogWarning("StreamUser not found for {Username} ({UserId}) on {ServiceType}",
+                    user.Username, user.Id, stream.ServiceType);
                 return;
+            }
+
+            var streamSubscriptions = await GetStreamSubscriptionsAsync(streamUser);
+            if (!streamSubscriptions.Any())
+            {
+                _streamOfflineLogger.LogDebug("No subscriptions found for {Username} ({UserId})",
+                    user.Username, user.Id);
+                return;
+            }
 
             foreach (var subscription in streamSubscriptions)
             {
-                if (!subscription.DiscordGuild.IsInBeta)
-                    continue;
-
-                if (subscription.DiscordGuild.DiscordId != 225471771355250688)
-                    continue;
-
-                Expression<Func<StreamNotification, bool>> previousNotificationPredicate = (i =>
-                    i.ServiceType == subscription.User.ServiceType &&
-                    i.User_SourceID == subscription.User.SourceID &&
-                    i.DiscordGuild_DiscordId == subscription.DiscordGuild.DiscordId &&
-                    i.DiscordChannel_DiscordId == subscription.DiscordChannel.DiscordId &&
-                    i.DiscordMessage_DiscordId != null &&
-                    i.Stream_SourceID == stream.Id &&
-                    i.Success == true
-                );
-                var lastNotification = await _work.NotificationRepository.SingleOrDefaultAsync(previousNotificationPredicate);
-
-                if (lastNotification == null)
-                    continue;
-                if (lastNotification.DiscordMessage_DiscordId == null)
-                    continue;
-
-                // Try to get the guild
-                SocketGuild? guild = null;
                 try
                 {
-                    guild = _client.GetGuild(subscription.DiscordGuild.DiscordId);
+                    await ProcessSubscriptionOffline(stream, streamUser, subscription);
                 }
-                catch (HttpException ex)
+                catch (Exception ex)
                 {
-                    // If it's an unknown/invalid guild, just continue on
-                    if (
-                        ex.DiscordCode == DiscordErrorCode.UnknownGuild ||
-                        ex.DiscordCode == DiscordErrorCode.InvalidGuild
-                    )
-                        continue;
-                    // Throw any error that wasn't expected
-                    throw;
+                    _streamOfflineLogger.LogError(ex, "Error processing offline subscription {SubscriptionId} for {Username}",
+                        subscription.Id, user.Username);
                 }
-                if (guild == null)
-                    continue;
-
-                // Try to get the channel
-                SocketTextChannel? channel = null;
-                try
-                {
-                    channel = guild.GetTextChannel(subscription.DiscordChannel.DiscordId);
-                }
-                catch (HttpException ex)
-                {
-                    // If it's an unknown channel, just continue on
-                    if (ex.DiscordCode == DiscordErrorCode.UnknownChannel)
-                        continue;
-                    throw;
-                }
-                if (channel == null)
-                    continue;
-
-                // Try to get the message
-                IMessage? message = null;
-                try
-                {
-                    message = await channel.GetMessageAsync((ulong)lastNotification.DiscordMessage_DiscordId);
-                }
-                catch (HttpException ex)
-                {
-                    // If it's an unknown message, just continue on
-                    if (ex.DiscordCode == DiscordErrorCode.UnknownMessage)
-                        continue;
-                    throw;
-                }
-
-                if (message == null || message?.Author?.Id != _client.CurrentUser.Id || message is not SocketUserMessage)
-                    continue;
-
-                var embed = message.Embeds.FirstOrDefault();
-                if (embed == null)
-                    continue;
-
-                var newEmbed = embed.ToEmbedBuilder();
-                newEmbed.WithColor(Color.LightGrey);
-
-                var offlineTimestamp = TimestampTag.FromDateTime(DateTime.UtcNow, TimestampTagStyles.Relative);
-                var statusMessage = $"Offline {offlineTimestamp}";
-                var statusField = newEmbed.Fields.Where(i => i.Name.Equals("Status", StringComparison.InvariantCultureIgnoreCase)).FirstOrDefault();
-
-                if (statusField == null)
-                    newEmbed.AddField(name: "Status", value: statusMessage, inline: false);
-                else
-                    statusField.WithValue(statusMessage).WithIsInline(false);
-
-                await channel.ModifyMessageAsync(messageId: message.Id, i =>
-                {
-                    i.Embed = newEmbed.Build();
-                });
             }
+        }
+
+        private async Task ProcessSubscriptionOffline(ILiveBotStream stream, StreamUser streamUser, StreamSubscription subscription)
+        {
+            if (subscription.DiscordGuild == null || subscription.DiscordChannel == null)
+            {
+                _streamOfflineLogger.LogWarning("Subscription {SubscriptionId} has null guild or channel", subscription.Id);
+                return;
+            }
+
+            var lastNotification = await GetLastNotification(subscription, stream.Id);
+            if (lastNotification?.DiscordMessage_DiscordId == null)
+            {
+                _streamOfflineLogger.LogDebug("No last notification with message ID found for subscription {SubscriptionId}",
+                    subscription.Id);
+                return;
+            }
+
+            // A repeated offline event would move the embed's offline time to now.
+            if (lastNotification.OfflineAt != null)
+            {
+                _streamOfflineLogger.LogDebug("Notification for subscription {SubscriptionId} was already marked offline at {OfflineAt}",
+                    subscription.Id, lastNotification.OfflineAt);
+                return;
+            }
+
+            var guild = await GetGuildSafelyAsync(subscription.DiscordGuild.DiscordId);
+            if (guild == null)
+            {
+                _streamOfflineLogger.LogWarning("Could not access guild {GuildId} for subscription {SubscriptionId}",
+                    subscription.DiscordGuild.DiscordId, subscription.Id);
+                return;
+            }
+
+            var channel = await GetChannelSafelyAsync(guild, subscription.DiscordChannel.DiscordId);
+            if (channel == null)
+            {
+                _streamOfflineLogger.LogWarning("Could not access channel {ChannelId} in guild {GuildId} for subscription {SubscriptionId}",
+                    subscription.DiscordChannel.DiscordId, subscription.DiscordGuild.DiscordId, subscription.Id);
+                return;
+            }
+
+            await ProcessOfflineMessage(stream, streamUser, subscription, lastNotification, channel);
+        }
+
+        private async Task<StreamNotification?> GetLastNotification(StreamSubscription subscription, string streamId)
+        {
+            var predicate = StreamOfflineHelper.CreatePreviousNotificationPredicate(subscription, subscription.User, streamId);
+            return await _work.NotificationRepository.SingleOrDefaultAsync(predicate);
+        }
+
+        private async Task ProcessOfflineMessage(
+            ILiveBotStream stream,
+            StreamUser streamUser,
+            StreamSubscription subscription,
+            StreamNotification lastNotification,
+            SocketTextChannel channel)
+        {
+            try
+            {
+                var message = await GetMessageSafelyAsync(channel, (ulong)lastNotification.DiscordMessage_DiscordId!);
+
+                if (!IsValidBotMessage(message))
+                {
+                    _streamOfflineLogger.LogWarning("Notification message {MessageId} is not a valid bot message in channel {ChannelId}",
+                        lastNotification.DiscordMessage_DiscordId, channel.Id);
+                    await UpdateNotificationWithErrorAsync(lastNotification,
+                        "Notification message inaccessible when marking offline");
+                    return;
+                }
+
+                await UpdateMessageToOffline(message!, channel, lastNotification);
+            }
+            catch (InsufficientPermissionsException ex)
+            {
+                _streamOfflineLogger.LogWarning(ex, "Insufficient permissions for guild {GuildId} channel {ChannelId}, removing subscription {SubscriptionId}",
+                    subscription.DiscordGuild!.DiscordId, subscription.DiscordChannel!.DiscordId, subscription.Id);
+                await HandlePermissionError(streamUser, stream, subscription);
+            }
+            catch (HttpException ex) when (ex.DiscordCode == DiscordErrorCode.UnknownMessage)
+            {
+                _streamOfflineLogger.LogWarning("Message {MessageId} not found when marking offline for subscription {SubscriptionId}",
+                    lastNotification.DiscordMessage_DiscordId, subscription.Id);
+                await UpdateNotificationWithErrorAsync(lastNotification,
+                    "Notification message missing when marking offline");
+            }
+            catch (Exception ex)
+            {
+                _streamOfflineLogger.LogError(ex, "Unexpected error processing offline message {MessageId} for subscription {SubscriptionId}",
+                    lastNotification.DiscordMessage_DiscordId, subscription.Id);
+                await UpdateNotificationWithErrorAsync(lastNotification,
+                    $"Unexpected error when marking offline: {ex.Message}");
+            }
+        }
+
+        private async Task UpdateMessageToOffline(IMessage message, SocketTextChannel channel, StreamNotification lastNotification)
+        {
+            try
+            {
+                var offlineAt = DateTime.UtcNow;
+                var embed = message.Embeds.FirstOrDefault();
+                var embedBuilder = StreamOfflineHelper.UpdateEmbedWithOfflineStatus(embed, offlineAt);
+
+                await ModifyMessageSafelyAsync(channel, message.Id, properties =>
+                {
+                    properties.Embed = embedBuilder.Build();
+                });
+
+                lastNotification.OfflineAt = offlineAt;
+                lastNotification.Success = true;
+                lastNotification.LogMessage = StreamOfflineHelper.CreateOfflineLogMessage(offlineAt);
+                await _work.NotificationRepository.UpdateAsync(lastNotification);
+            }
+            catch (Exception ex)
+            {
+                _streamOfflineLogger.LogError(ex, "Failed to update message {MessageId} to offline status", message.Id);
+                throw;
+            }
+        }
+
+        private async Task HandlePermissionError(StreamUser streamUser, ILiveBotStream stream, StreamSubscription subscription)
+        {
+            var reason = StreamOfflineHelper.CreateRemovalReason(
+                streamUser,
+                stream.ServiceType.ToString(),
+                subscription.DiscordGuild!.DiscordId,
+                subscription.DiscordChannel!.DiscordId,
+                (int)subscription.Id);
+
+            _streamOfflineLogger.LogInformation(reason);
+            await RemoveSubscriptionWithRolesAsync(subscription, reason);
         }
     }
 }
