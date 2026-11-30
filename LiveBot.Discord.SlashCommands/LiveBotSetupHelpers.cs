@@ -30,7 +30,11 @@ namespace LiveBot.Discord.SlashCommands
             string source = "csharp";
             string service = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name ?? "unknown";
             string hostname = Environment.GetEnvironmentVariable("HOSTNAME") ?? System.Net.Dns.GetHostName();
-            string[] tags = new[] { IsDebug ? "Debug" : "Production" };
+            // The bare tag is what the existing Datadog monitors filter on; env: is Datadog's reserved environment tag.
+            string environment = (builder.Configuration.GetValue<string>("LogEnvironment") ?? "").Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(environment))
+                environment = IsDebug ? "debug" : "production";
+            string[] tags = new[] { environment, $"env:{environment}" };
 
             builder.Services.AddCaching(instanceName: IsDebug ? "livebot:debug" : "livebot:live", configuration: builder.Configuration);
 
@@ -102,6 +106,8 @@ namespace LiveBot.Discord.SlashCommands
 
             // Add my own stats logging
             builder.Services.AddHostedService<LiveBotStats>();
+
+            builder.Services.AddHostedService<NotificationRetentionService>();
 
             await Task.CompletedTask;
             return builder;
