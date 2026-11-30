@@ -103,6 +103,8 @@ namespace LiveBot.Discord.SlashCommands
             // Add my own stats logging
             builder.Services.AddHostedService<LiveBotStats>();
 
+            builder.Services.AddHostedService<NotificationRetentionService>();
+
             await Task.CompletedTask;
             return builder;
         }
