@@ -1,56 +1,46 @@
-﻿using System.Timers;
-using Discord.WebSocket;
+﻿using Discord.WebSocket;
 using LiveBot.Core.Repository.Interfaces;
 
 namespace LiveBot.Discord.SlashCommands.DiscordStats
 {
-    public class LiveBotStats : IHostedService
+    /// <summary>
+    /// Logs the guild and subscription counts every five minutes
+    /// </summary>
+    public class LiveBotStats(ILogger<LiveBotStats> logger, DiscordShardedClient discordClient, IUnitOfWorkFactory factory) : BackgroundService
     {
-        internal readonly ILogger<LiveBotStats> _logger;
-        internal readonly DiscordShardedClient _discordClient;
-        internal readonly IUnitOfWorkFactory _factory;
-        internal System.Timers.Timer _timer;
+        private static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
 
-        public LiveBotStats(ILogger<LiveBotStats> logger, DiscordShardedClient discordClient, IUnitOfWorkFactory factory)
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            _logger = logger;
-            _discordClient = discordClient;
-            _factory = factory;
+            using var timer = new PeriodicTimer(Interval);
 
-            TimeSpan timeSpan = TimeSpan.FromMinutes(5);
-            _timer = new System.Timers.Timer(timeSpan.Duration().TotalMilliseconds)
+            try
             {
-                AutoReset = true
-            };
-            _timer.Elapsed += LogInformation;
+                // Waits for the first tick so the shards have connected before the guild count is read.
+                while (await timer.WaitForNextTickAsync(stoppingToken))
+                {
+                    await LogStatsAsync(stoppingToken);
+                }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+            }
         }
 
-        public Task StartAsync(CancellationToken cancellationToken)
-        {
-            _timer.Start();
-            return Task.CompletedTask;
-        }
-
-        public Task StopAsync(CancellationToken cancellationToken)
-        {
-            _timer.Stop();
-            return Task.CompletedTask;
-        }
-
-        public async void LogInformation(object? sender = null, ElapsedEventArgs? e = null)
+        private async Task LogStatsAsync(CancellationToken stoppingToken)
         {
             try
             {
-                await using var work = _factory.Create();
-                _logger.LogInformation(
+                await using var work = factory.Create();
+                logger.LogInformation(
                     "Current Stats: {GuildCount} {SubscriptionCount}",
-                    _discordClient.Guilds.Count,
+                    discordClient.Guilds.Count,
                     await work.SubscriptionRepository.LongCountAsync()
                 );
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                _logger.LogError(exception: ex, message: "Error logging current stats");
+                logger.LogError(exception: ex, message: "Error logging current stats");
             }
         }
     }
