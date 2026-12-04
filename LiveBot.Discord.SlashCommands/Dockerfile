@@ -1,8 +1,7 @@
 #See https://aka.ms/containerfastmode to understand how Visual Studio uses this Dockerfile to build your images for faster debugging.
 
-FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS base
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
 WORKDIR /app
-# .NET 8 ASP.NET images default to 8080/8443
 EXPOSE 8080
 EXPOSE 8443
 ENV ASPNETCORE_URLS="http://+:8080"
@@ -25,8 +24,10 @@ ENV LiveBot_DiscordBots_API=""
 ENV LiveBot_TopGG_API=""
 ENV Redis_connectionstring=""
 ENV HEALTHCHECK_PATH="/healthz/live"
+# Npgsql 10 tries GSSAPI encryption by default, and without libgssapi_krb5 in this image the attempt logs a library load error.
+ENV PGGSSENCMODE="disable"
 
-FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 COPY ["nuget.config", "."]
 COPY ["LiveBot.Discord.SlashCommands/LiveBot.Discord.SlashCommands.csproj", "LiveBot.Discord.SlashCommands/"]
