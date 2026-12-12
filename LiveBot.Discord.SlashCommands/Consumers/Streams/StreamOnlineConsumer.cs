@@ -602,7 +602,7 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Streams
         }
 
         // Keep in sync with HasStoredValuesChanged, which decides whether this copy is worth an UPDATE.
-        private static void CopyNotificationValues(StreamNotification target, StreamNotification source)
+        internal static void CopyNotificationValues(StreamNotification target, StreamNotification source)
         {
             target.ServiceType = source.ServiceType;
             target.Message = source.Message;
@@ -629,7 +629,7 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Streams
             target.DiscordRole_Name = source.DiscordRole_Name;
         }
 
-        private static bool HasNotificationChanged(StreamNotification existing, StreamNotification updated)
+        internal static bool HasNotificationChanged(StreamNotification existing, StreamNotification updated)
         {
             return
                 !string.Equals(existing.Message ?? string.Empty, updated.Message ?? string.Empty, StringComparison.Ordinal) ||
@@ -647,7 +647,7 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Streams
         }
 
         // Keep in sync with CopyNotificationValues so skipping the UPDATE never drops a value.
-        private static bool HasStoredValuesChanged(StreamNotification existing, StreamNotification updated)
+        internal static bool HasStoredValuesChanged(StreamNotification existing, StreamNotification updated)
         {
             return
                 HasNotificationChanged(existing, updated) ||
