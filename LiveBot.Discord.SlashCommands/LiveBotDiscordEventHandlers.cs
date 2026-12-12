@@ -70,11 +70,12 @@ namespace LiveBot.Discord.SlashCommands
         /// <param name="beforeGuild"></param>
         /// <param name="afterGuild"></param>
         /// <returns></returns>
-        public async Task GuildUpdated(SocketGuild beforeGuild, SocketGuild afterGuild)
+        public async Task GuildUpdated(IGuild beforeGuild, IGuild afterGuild)
         {
             if (
                 beforeGuild.Name.Equals(afterGuild.Name, StringComparison.InvariantCultureIgnoreCase) &&
-                beforeGuild.IconUrl.Equals(afterGuild.IconUrl, StringComparison.InvariantCultureIgnoreCase)
+                // IconUrl is null for a guild without an icon
+                String.Equals(beforeGuild.IconUrl, afterGuild.IconUrl, StringComparison.InvariantCultureIgnoreCase)
             )
                 return;
             var context = new DiscordGuildUpdate { GuildId = afterGuild.Id, GuildName = afterGuild.Name, IconUrl = afterGuild.IconUrl };

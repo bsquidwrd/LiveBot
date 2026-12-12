@@ -10,13 +10,13 @@ namespace LiveBot.Discord.SlashCommands.Helpers
 
         public override Task<TypeConverterResult> ReadAsync(IInteractionContext context, IApplicationCommandInteractionDataOption option, IServiceProvider services)
         {
-            if (option.Value is string uriString)
-            {
-                if (uriString != null)
-                    return Task.FromResult(TypeConverterResult.FromSuccess(new Uri(uriString: uriString)));
-            }
-            context.Interaction.RespondAsync(text: $"Could not convert your input to a proper URL. Please try again", ephemeral: true);
-            throw new Exception("Could not parse input string to URL");
+            if (Uri.TryCreate(option.Value as string, UriKind.Absolute, out var uri))
+                return Task.FromResult(TypeConverterResult.FromSuccess(uri));
+
+            return Task.FromResult(TypeConverterResult.FromError(
+                InteractionCommandError.ConvertFailed,
+                "Could not convert your input to a proper URL. Enter the full address, for example https://twitch.tv/bsquidwrd"
+            ));
         }
     }
 
