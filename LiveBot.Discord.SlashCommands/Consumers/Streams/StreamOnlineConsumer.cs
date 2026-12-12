@@ -534,14 +534,16 @@ namespace LiveBot.Discord.SlashCommands.Consumers.Streams
             return notificationDelay;
         }
 
-        private async Task<IUserMessage> SendDiscordMessage(SocketTextChannel channel, string notificationMessage, Embed embed, TimeSpan lockTimeout)
+        internal static async Task<IUserMessage> SendDiscordMessage(IMessageChannel channel, string notificationMessage, Embed embed, TimeSpan lockTimeout)
         {
             CancellationTokenSource cancellationToken = new();
             cancellationToken.CancelAfter((int)lockTimeout.TotalMilliseconds);
 
             var messageRequestOptions = new RequestOptions()
             {
-                RetryMode = RetryMode.AlwaysFail,
+                // Discord.Net sends one message at a time to a channel until it learns the channel's limit, and without this
+                // it refuses the others. Timeouts are not retried because Discord may have posted the message.
+                RetryMode = RetryMode.RetryRatelimit,
                 Timeout = (int)lockTimeout.TotalMilliseconds,
                 CancelToken = cancellationToken.Token
             };
