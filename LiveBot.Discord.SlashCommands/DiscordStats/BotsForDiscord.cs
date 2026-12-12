@@ -10,7 +10,7 @@ namespace LiveBot.Discord.SlashCommands.DiscordStats
         {
             SiteName = "BotsForDiscord";
             ApiConfigName = "BotsForDiscord_API";
-            UpdateUrl = "https://discords.com/bots/api/bot/{BotId}";
+            UpdateUrl = "https://discords.com/bots/api/bot/{BotId}/setservers";
             GuildCountFieldName = "server_count";
         }
 
