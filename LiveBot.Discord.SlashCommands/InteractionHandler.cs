@@ -76,15 +76,20 @@ namespace LiveBot.Discord.SlashCommands
 
         internal async Task InteractionExecuted(ICommandInfo commandInfo, IInteractionContext context, DNetInteractions.IResult result)
         {
+            var exception = (Exception?)result.GetType()?.GetProperty("Exception")?.GetValue(result, null);
+
             if (!result.IsSuccess && result.Error != null)
             {
+                // Commands throw ArgumentException with a message for the user, and Discord.Net wraps it in an exception with a generic one
+                var reason = exception?.InnerException is ArgumentException userError ? userError.Message : result.ErrorReason;
+
                 try
                 {
                     var WarningEmoji = new Emoji("\u26A0");
                     var embed = new EmbedBuilder()
                         .WithColor(Color.Red)
                         .WithTitle($"{WarningEmoji} Error!")
-                        .WithDescription(result.ErrorReason)
+                        .WithDescription(reason)
                         .Build();
 
                     await context.Interaction.FollowupAsync(ephemeral: true, embed: embed);
@@ -98,7 +103,7 @@ namespace LiveBot.Discord.SlashCommands
 
             _logger.Log(
                     logLevel: logLevel,
-                    exception: (Exception?)result.GetType()?.GetProperty("Exception")?.GetValue(result, null),
+                    exception: exception,
                     message: "Running {ModuleName} {CommandName} for {Username} ({UserId}) in {GuildName} ({GuildId}) - {ErrorType}: {ErrorReason}",
                     commandInfo?.Module?.Name ?? "Unknown",
                     commandInfo?.Name ?? "Unknown",
